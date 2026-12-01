@@ -1,7 +1,7 @@
 # Doge Code 最小可安装源码（doge-code-install）
 
 <!-- sync:start -->
-> **当前版本** `2.1.361` · 源码等同 `doge-code` 提交 `78aaabba59e2`（2026-11-27）· 2615 个文件
+> **当前版本** `2.1.362` · 源码等同 `doge-code` 提交 `05a3a422e1e3`（2026-12-01）· 2615 个文件
 > 本目录由 `bun tools/sync-install-source.ts` 按清单生成；除本文件的说明正文外请勿手改。
 <!-- sync:end -->
 

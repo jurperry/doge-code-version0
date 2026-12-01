@@ -1,3 +1,4 @@
+import { isTextOnlyModel } from '../../utils/model/inputModality.js'
 import { getModelConnection, readModelApiStorage } from '../../utils/model/runtimeModelContext.js'
 import type {
   BetaContentBlock,
@@ -1001,7 +1002,7 @@ function getPreviousRequestIdFromMessages(
 }
 
 function isMedia(
-  block: BetaContentBlockParam,
+  block: { type: string },
 ): block is BetaImageBlockParam | BetaRequestDocumentBlock {
   return block.type === 'image' || block.type === 'document'
 }
@@ -1058,7 +1059,7 @@ export function stripExcessMediaItems(
         })
         return filtered.length === block.content.length
           ? block
-          : { ...block, content: filtered }
+          : { ...block, content: filtered.length ? filtered : '[已省略图文附件]' }
       })
       .filter(block => {
         if (toRemove > 0 && isMedia(block)) {
@@ -1072,7 +1073,7 @@ export function stripExcessMediaItems(
       ? msg
       : {
           ...msg,
-          message: { ...msg.message, content: stripped },
+          message: { ...msg.message, content: stripped.length ? stripped : [{ type: 'text', text: '[已省略图文附件]' }] },
         }
   }) as (UserMessage | AssistantMessage)[]
 }
@@ -1375,9 +1376,16 @@ async function* queryModel(
   // The API rejects requests with >100 media items but returns a confusing error.
   // Rather than erroring (which is hard to recover from in Cowork/CCD), we
   // silently drop the oldest media items to stay within the limit.
+  const textOnly = isTextOnlyModel(options.model)
+  if (textOnly) {
+    const latest = messagesForAPI.at(-1)
+    if (latest?.type === 'user' && Array.isArray(latest.message.content) && latest.message.content.some(isMedia)) {
+      throw new Error('当前模型仅支持文本，请移除图片或 PDF，或切换至图文模型')
+    }
+  }
   messagesForAPI = stripExcessMediaItems(
     messagesForAPI,
-    API_MAX_MEDIA_PER_REQUEST,
+    textOnly ? 0 : API_MAX_MEDIA_PER_REQUEST,
   )
 
   // Instrumentation: Track message count after normalization

@@ -1,3 +1,6 @@
+import { wasLegacyDefault } from './legacyReasoningDefaults.js'
+import { inferReasoningPolicy as inferCatalogReasoningPolicy } from './modelPresets.js'
+export { inferCatalogReasoningPolicy }
 /**
  * Unified Model Catalog (CLI side).
  *
@@ -68,6 +71,8 @@ export interface ReasoningPolicy {
 }
 
 export interface CatalogModel {
+  reasoningSource?: 'auto' | 'manual'
+  inputModality?: 'text' | 'image-text'
   id: string
   upstreamModel: string
   displayName: string
@@ -176,6 +181,10 @@ function normalizeCatalog(raw: unknown): ModelCatalog | undefined {
         const modelId = typeof rawModel.id === 'string' && rawModel.id.trim()
           ? rawModel.id.trim()
           : hashId('m', `${id}|${normalizeModelName(upstreamModel)}`)
+        const saved = isRecord(rawModel.reasoning) ? rawModel.reasoning as unknown as ReasoningPolicy : undefined
+        const baseURL = typeof rawConnection.baseURL === 'string' ? rawConnection.baseURL : undefined
+        const automatic = rawModel.reasoningSource === 'auto' || !saved ||
+          (!rawModel.reasoningSource && wasLegacyDefault(protocol, baseURL, upstreamModel, saved))
         models.push({
           id: modelId,
           upstreamModel,
@@ -183,8 +192,12 @@ function normalizeCatalog(raw: unknown): ModelCatalog | undefined {
             ? rawModel.displayName.trim()
             : upstreamModel,
           ...(typeof rawModel.contextWindow === 'number' ? { contextWindow: rawModel.contextWindow } : {}),
+          ...(rawModel.inputModality === 'text' || rawModel.inputModality === 'image-text' ? { inputModality: rawModel.inputModality } : {}),
           ...(typeof rawModel.maxOutputTokens === 'number' && Number.isSafeInteger(rawModel.maxOutputTokens) && rawModel.maxOutputTokens > 0 ? { maxOutputTokens: rawModel.maxOutputTokens } : {}),
-          ...(isRecord(rawModel.reasoning) ? { reasoning: rawModel.reasoning as unknown as ReasoningPolicy } : {}),
+          ...(saved || rawModel.reasoningSource === 'auto' ? {
+            reasoningSource: automatic ? 'auto' as const : 'manual' as const,
+            reasoning: automatic ? inferCatalogReasoningPolicy(protocol, baseURL, upstreamModel) : saved,
+          } : {}),
         })
       }
     }
@@ -637,6 +650,7 @@ export function endpointToCatalog(endpoint: CatalogEndpoint, existing?: ModelCat
   for (const connection of nextConnections) {
     for (const model of connection.models) {
       if (!model.reasoning) {
+        model.reasoningSource = 'auto'
         model.reasoning = inferCatalogReasoningPolicy(connection.protocol, connection.baseURL, model.upstreamModel)
       }
     }
@@ -653,152 +667,4 @@ export function writeCatalogFromEndpoint(endpoint: CatalogEndpoint): void {
   const next = endpointToCatalog(endpoint, current)
   if (current && JSON.stringify(current) === JSON.stringify(next)) return
   writeModelCatalog(next)
-}
-// ---- Migration-time reasoning inference -------------------------------------
-// App materializes these policies on save; CLI does the same for legacy
-// profiles / providers created from the terminal, so thinking never silently
-// disappears when the App has not been opened yet.
-
-const ALL_LEVELS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max']
-const BASE_LEVELS: EffortLevel[] = ['low', 'medium', 'high']
-
-function inferNamed(
-  field: string,
-  levels: EffortLevel[],
-  wireMap?: Partial<Record<EffortLevel, string>>,
-  appliedMap?: Partial<Record<EffortLevel, EffortLevel>>,
-): EffortPolicy {
-  return {
-    mode: 'named',
-    field,
-    levels: [...levels],
-    ...(wireMap ? { wireMap } : {}),
-    ...(appliedMap ? { appliedMap } : {}),
-  }
-}
-
-function inferPolicy(
-  preset: ReasoningPresetId,
-  thinking: ThinkingPolicy,
-  effort: EffortPolicy,
-): ReasoningPolicy {
-  return {
-    preset,
-    thinking,
-    effort,
-    response: { openaiFields: ['reasoning_content', 'reasoning'], display: 'full' },
-  }
-}
-
-function inferEffortField(protocol: ModelProtocol): string {
-  return protocol === 'anthropic' ? 'output_config.effort' : protocol === 'responses' ? 'reasoning.effort' : 'reasoning_effort'
-}
-
-function isOfficialAnthropic(baseURL?: string): boolean {
-  if (!baseURL?.trim()) return true
-  try {
-    const host = new URL(baseURL.trim()).host.toLowerCase()
-    return host === 'api.anthropic.com' || host.endsWith('.anthropic.com')
-  } catch {
-    return false
-  }
-}
-
-function isClaude45(id: string): boolean {
-  return /^claude-(?:opus|sonnet|haiku)-4-5(?:$|[-.])/.test(id)
-}
-
-function isClaudeModern(id: string): boolean {
-  return (
-    /^claude-(?:fable|mythos)-(?:5|5-1)(?:$|[-.])/.test(id)
-    || /^claude-opus-(?:5|5-5|4-[678])(?:$|[-.])/.test(id)
-    || /^claude-sonnet-(?:5|4-6)(?:$|[-.])/.test(id)
-  )
-}
-
-function claudeLevels(id: string): EffortLevel[] {
-  if (/^claude-opus-4-8(?:$|[-.])/.test(id)) return [...ALL_LEVELS]
-  if (isClaudeModern(id) || /^claude-opus-4-5(?:$|[-.])/.test(id) || /^claude-sonnet-4-5(?:$|[-.])/.test(id)) {
-    return [...BASE_LEVELS]
-  }
-  return []
-}
-
-function anthropicThinking(id: string): ThinkingPolicy {
-  if (isClaudeModern(id)) {
-    return { mode: 'value', field: 'thinking', value: { type: 'adaptive', display: 'summarized' } }
-  }
-  if (isClaude45(id)) {
-    return { mode: 'budget', field: 'thinking', budgetTokens: 4096 }
-  }
-  return { mode: 'none' }
-}
-
-function anthropicInference(id: string, baseURL: string | undefined): ReasoningPolicy {
-  const official = isOfficialAnthropic(baseURL)
-  if (!official) {
-    return inferPolicy(
-      'anthropic',
-      { mode: 'none' },
-      /^claude-/.test(id) ? inferNamed('output_config.effort', BASE_LEVELS) : { mode: 'none' },
-    )
-  }
-  const levels = claudeLevels(id)
-  return inferPolicy(
-    'anthropic',
-    anthropicThinking(id),
-    levels.length ? inferNamed('output_config.effort', levels) : { mode: 'none' },
-  )
-}
-
-/** Conservative mirror of App inferReasoningPolicy for migrated models. */
-export function inferCatalogReasoningPolicy(
-  protocol: ModelProtocol,
-  baseURL: string | undefined,
-  model: string,
-): ReasoningPolicy {
-  const id = normalizeModelName(model)
-  const field = inferEffortField(protocol)
-  if (/^claude-/.test(id)) return anthropicInference(id, baseURL)
-  if (/deepseek/.test(id)) {
-    return inferPolicy('deepseek', { mode: 'always' }, inferNamed(field, ALL_LEVELS, { medium: 'high', xhigh: 'high' }, { medium: 'high', xhigh: 'high' }))
-  }
-  if (/glm-|flashx/.test(id)) {
-    if (/glm-5\.3|flashx/.test(id)) {
-      return inferPolicy('glm', { mode: 'always' }, inferNamed(field, ALL_LEVELS, { medium: 'high', xhigh: 'max' }, { medium: 'high', xhigh: 'max' }))
-    }
-    if (/glm-5\.2/.test(id)) {
-      return inferPolicy('glm', { mode: 'always' }, inferNamed(field, ALL_LEVELS, undefined, { low: 'high', medium: 'high', xhigh: 'max' }))
-    }
-    return inferPolicy('glm', { mode: 'always' }, inferNamed(field, ALL_LEVELS))
-  }
-  if (/kimi|moonshot/.test(id)) {
-    if (/k2\.6|k2\.7/.test(id)) return inferPolicy('kimi', { mode: 'always' }, { mode: 'none' })
-    return inferPolicy('kimi', { mode: 'always' }, inferNamed(field, ALL_LEVELS, { medium: 'high', xhigh: 'high' }, { medium: 'high', xhigh: 'high' }))
-  }
-  if (/qwen/.test(id)) {
-    if (protocol === 'openai') {
-      return inferPolicy('qwen', { mode: 'toggle', field: 'enable_thinking', on: true, off: false }, {
-        mode: 'budget',
-        field: 'thinking_budget',
-        levels: ALL_LEVELS,
-        budgets: { low: 1024, medium: 4096, high: 16384, xhigh: 24576, max: 32768 },
-        maxBudget: 32768,
-        reserveOutputTokens: 1024,
-      })
-    }
-    if (protocol === 'responses') {
-      return inferPolicy('qwen', { mode: 'always' }, { mode: 'none' })
-    }
-    return inferPolicy('qwen', { mode: 'always' }, inferNamed('output_config.effort', ALL_LEVELS, { low: 'high', medium: 'high', xhigh: 'max', max: 'max' }, { low: 'high', medium: 'high', xhigh: 'max' }))
-  }
-  if (/grok/.test(id)) {
-    return inferPolicy('xai', { mode: 'always' }, inferNamed(field, ALL_LEVELS, undefined, /grok-(?:4\.6|5)/.test(id) ? { max: 'xhigh' } : { xhigh: 'high', max: 'high' }))
-  }
-  if (/^(?:o[1-9](?:$|[-.])|gpt-5(?:$|[-.]))/.test(id)) {
-    return protocol === 'responses'
-      ? inferPolicy('openai', { mode: 'value', field: 'reasoning.summary', value: 'auto' }, inferNamed(field, BASE_LEVELS))
-      : inferPolicy('openai', { mode: 'none' }, inferNamed(field, BASE_LEVELS))
-  }
-  return inferPolicy('generic', { mode: 'none' }, { mode: 'none' })
 }

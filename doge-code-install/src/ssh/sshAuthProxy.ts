@@ -1,8 +1,8 @@
+import { catalogConnectionForRequest } from '../utils/model/modelCatalog.js'
+import { isTextOnlyModel } from '../utils/model/inputModality.js'
 import { createServer, type Server } from 'http'
 import { randomUUID } from 'crypto'
 import { Readable } from 'stream'
-import { getOauthConfig } from '../constants/oauth.js'
-import { getClaudeAIOAuthTokens, isClaudeAISubscriber } from '../utils/auth.js'
 import { getModelConnection, getModelEnvironment } from '../utils/model/runtimeModelContext.js'
 import { getProxyFetchOptions } from '../utils/proxy.js'
 
@@ -13,8 +13,7 @@ export type SSHAuthProxy = {
 }
 
 function upstreamUrl(pathname: string, query: string): string {
-  const subscriber = isClaudeAISubscriber()
-  const base = subscriber ? getOauthConfig().BASE_API_URL : getModelConnection().baseURL
+  const base = getModelConnection().baseURL
   const url = new URL(base)
   url.pathname = `${url.pathname.replace(/\/+$/, '')}${pathname.startsWith('/') ? pathname : `/${pathname}`}`
   const search = new URLSearchParams(query)
@@ -45,14 +44,21 @@ function upstreamHeaders(headers: Record<string, string | string[] | undefined>)
   delete result['X-Api-Key']
 
   const connection = getModelConnection()
-  const oauth = getClaudeAIOAuthTokens()?.accessToken
-  if (isClaudeAISubscriber() && oauth) {
-    result.Authorization = `Bearer ${oauth}`
-  } else if (connection.apiKey) {
+  if (connection.apiKey) {
     if (connection.provider !== 'anthropic' || connection.authTokenType === 'ANTHROPIC_AUTH_TOKEN') result.Authorization = `Bearer ${connection.apiKey}`
     else result['x-api-key'] = connection.apiKey
   }
   return result
+}
+
+// Check the actual wire payload locally too: an older remote CLI may ignore
+// the model capability snapshot. Traverse message content, including tool results.
+function containsMedia(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(containsMedia)
+  if (value === null || typeof value !== 'object') return false
+  const part = value as Record<string, unknown>
+  return ['image', 'image_url', 'input_image', 'document', 'file', 'input_file'].includes(String(part.type)) ||
+    containsMedia(part.content) || containsMedia(part.output)
 }
 
 export async function startSSHAuthProxy(): Promise<SSHAuthProxy> {
@@ -69,10 +75,35 @@ export async function startSSHAuthProxy(): Promise<SSHAuthProxy> {
     res.once('close', () => abort.abort())
     try {
       const url = new URL(req.url ?? '/', 'http://doge-ssh.local')
+      let body: BodyInit | undefined = req.method === 'GET' || req.method === 'HEAD' ? undefined : req as unknown as BodyInit
+      const models = catalogConnectionForRequest(getModelEnvironment())?.connection.models
+      if (body && models?.some(model => model.inputModality === 'text')) {
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+          size += chunk.length
+          if (size > 128 * 1024 * 1024) { res.writeHead(413); res.end(); return }
+          chunks.push(chunk)
+        }
+        const raw = Buffer.concat(chunks)
+        let payload: Record<string, unknown> | undefined
+        try {
+          const parsed = JSON.parse(raw.toString('utf8'))
+          if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>
+        } catch {
+          // Non-JSON body: forward as-is
+        }
+        if (payload && isTextOnlyModel(String(payload.model ?? 'default')) && containsMedia(payload.messages ?? payload.input)) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: '当前模型仅支持文本，请移除图文附件或切换模型' } }))
+          return
+        }
+        body = raw
+      }
       const response = await fetch(upstreamUrl(url.pathname, url.search), {
         method: req.method,
         headers: upstreamHeaders(req.headers),
-        ...(req.method !== 'GET' && req.method !== 'HEAD' ? { body: req as unknown as BodyInit, duplex: 'half' } : {}),
+        ...(body && { body, duplex: 'half' }),
         signal: abort.signal,
         ...getProxyFetchOptions(),
       } as RequestInit)
