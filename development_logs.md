@@ -149,12 +149,19 @@
 - CU：以 `computer-use.lock` 为 UI 真值，不用 assistant/result 猜；子代理不启动 CU 会话；不全局广播 Esc。
 - 模型/测试：不给 tmux 队友命令行加认证密钥；不把 `customApiStorage.model` 加回主模型链；不改 `tools/` 脚本求绿；不用新 key 绕过本应 storage 自愈的测试。
 
+### 1.10 模型能力、输入模态与第一方 OAuth 精简（2.1.362）
+
+1. 遇到问题：CLI 仍保留第一方 Claude AI OAuth 登录与订阅者分支，思考强度规则包含 2026-07 前的老模型，且未对文本模态模型做本地图片/PDF 拦截（含旧版远端 CLI 经 SSH 代理出站场景）。
+2. 解决方法：移除 `ConsoleOAuthFlow`、`OAuthFlowStep`、`src/services/oauth/index.ts` 及第一方登录/订阅者路由；收敛 `modelPresets` 与 `effortMatrix` 至 2026-07 后模型并提供 `legacyReasoningDefaults` 迁移判定；在 `claude.ts` 与 `sshAuthProxy.ts` 接入 `isTextOnlyModel` 本地拦截并容错非 JSON 请求体。
+3. 代码位置：`src/utils/model/{inputModality,modelPresets,legacyReasoningDefaults,modelCatalog,effortCapabilities,effortGateway,effortMatrix.json,runtimeModelContext,sshReasoningPolicy}.ts`、`src/services/api/{claude,client}.ts`、`src/ssh/sshAuthProxy.ts`、`src/utils/auth.ts`、`src/cli/handlers/auth.ts`。
+
 ## §2 版本里程碑索引
 
 ### 2.1 2.1.34x 近期
 
 | 版本 | 里程碑 |
 |---|---|
+| 2.1.362 | 12-01 模型输入模态本地拦截（含 SSH 代理）、思考预设收敛至 2026-07 后模型、移除第一方 Claude AI OAuth 登录与订阅者分支。 |
 | 2.1.361 | 11-27 SSH 文件通道的项目管理：项目目录标记、git 顶层目录、归档与删除；安装源码分发收进仓库（`doge-code-install/`）并在分支结束时同步。 |
 | 2.1.360 | 11-27 SSH 对话中继与文件通道，模型连接、权限和思考策略同步。 |
 | 2.1.359 | SSH 远程会话与协议安全；修复 Linux bun link 入口、OpenSSH 多行脚本传参及非交互 Bun 路径。 |

@@ -44,7 +44,7 @@ test('catalog reasoning policy wins over gateway heuristics', () => {
 
 test('official Anthropic and OpenAI endpoints pass levels through', () => {
   expect(
-    planEffortWire({ model: 'claude-opus-4-8', requested: 'xhigh', protocol: 'anthropic', baseURL: 'https://api.anthropic.com' }),
+    planEffortWire({ model: 'claude-opus-5', requested: 'xhigh', protocol: 'anthropic', baseURL: 'https://api.anthropic.com' }),
   ).toMatchObject({ gateway: 'anthropic', wireEffort: 'xhigh', applied: 'xhigh', downgraded: false })
 
   expect(
@@ -53,17 +53,17 @@ test('official Anthropic and OpenAI endpoints pass levels through', () => {
 })
 
 test('DeepSeek maps our ladder onto none/low/high/max', () => {
-  expect(planEffortWire({ model: 'deepseek-v4-pro', requested: 'medium', ...OPENAI })).toMatchObject({
+  expect(planEffortWire({ model: 'deepseek-v4.1-flash', requested: 'medium', ...OPENAI })).toMatchObject({
     gateway: 'deepseek',
     wireEffort: 'high',
     applied: 'high',
     downgraded: true,
   })
-  expect(planEffortWire({ model: 'deepseek-v4-pro', requested: 'xhigh', ...OPENAI })).toMatchObject({
+  expect(planEffortWire({ model: 'deepseek-v4.1-flash', requested: 'xhigh', ...OPENAI })).toMatchObject({
     wireEffort: 'high',
     applied: 'high',
   })
-  expect(planEffortWire({ model: 'deepseek-v4-pro', requested: 'max', ...OPENAI })).toMatchObject({
+  expect(planEffortWire({ model: 'deepseek-v4.1-flash', requested: 'max', ...OPENAI })).toMatchObject({
     wireEffort: 'max',
     applied: 'max',
   })
@@ -72,7 +72,7 @@ test('DeepSeek maps our ladder onto none/low/high/max', () => {
 test('DeepSeek Anthropic endpoint has no effort strength above max/high', () => {
   expect(
     planEffortWire({
-      model: 'deepseek-v4-pro',
+      model: 'deepseek-v4.1-flash',
       requested: 'xhigh',
       protocol: 'anthropic',
       baseURL: 'https://api.deepseek.com/anthropic',
@@ -98,10 +98,8 @@ test('GLM 5.3 and Flash map every protocol to the same three real levels', () =>
   }
 })
 
-test('GLM 5.2 maps low/medium → high and xhigh → max server-side', () => {
-  const base = { model: 'glm-5.2', protocol: 'openai' as const, baseURL: 'https://open.bigmodel.cn/api/paas/v4' }
-  expect(planEffortWire({ requested: 'xhigh', ...base })).toMatchObject({ wireEffort: 'xhigh', applied: 'max', downgraded: true })
-  expect(planEffortWire({ requested: 'medium', ...base })).toMatchObject({ wireEffort: 'medium', applied: 'high', downgraded: true })
+test('retired GLM has no implicit wire controls', () => {
+  expect(planEffortWire({ model: 'glm-5.2', protocol: 'openai', requested: 'medium', baseURL: 'https://api.z.ai' }).wireEffort).toBeUndefined()
 })
 
 test('Kimi k3 accepts low/high/max; forced-thinking variants cannot tune effort', () => {
@@ -162,7 +160,7 @@ test('xAI has no max; only 4.6+ expose xhigh; OpenRouter follows the full ladder
   ).toMatchObject({ gateway: 'xai', wireEffort: 'xhigh', applied: 'xhigh', downgraded: true })
   expect(
     planEffortWire({ model: 'grok-4.5', requested: 'max', protocol: 'openai', baseURL: 'https://api.x.ai/v1' }),
-  ).toMatchObject({ gateway: 'xai', wireEffort: 'high', applied: 'high' })
+  ).toMatchObject({ gateway: 'xai', reason: 'gateway-unsupported' })
   expect(
     planEffortWire({ model: 'anthropic/claude-opus-4-8', requested: 'max', protocol: 'openai', baseURL: 'https://openrouter.ai/api/v1' }),
   ).toMatchObject({ gateway: 'openrouter', wireEffort: 'max', applied: 'max' })
@@ -173,7 +171,7 @@ test('unknown custom gateways pass through and auto means no wire value', () => 
     planEffortWire({ model: 'mystery-model', requested: 'high', protocol: 'openai', baseURL: 'https://gw.example.test' }),
   ).toMatchObject({ gateway: 'generic', wireEffort: 'high', applied: 'high' })
   const auto = planEffortWire({
-    model: 'claude-opus-4-8',
+    model: 'claude-opus-5',
     requested: undefined,
     protocol: 'anthropic',
     baseURL: 'https://api.anthropic.com',

@@ -50,12 +50,12 @@ function writeCatalog(reasoning: Record<string, unknown> | undefined): void {
   }))
 }
 
-test('first-party Opus 4.8 exposes the full ladder with adaptive thinking', () => {
-  expect(getEffortCapability('claude-opus-4-8')).toMatchObject({
+test('current Claude-compatible model accepts declared levels', () => {
+  expect(getEffortCapability('claude-opus-5')).toMatchObject({
     supportsEffort: true,
     supportsMax: true,
     levels: ['low', 'medium', 'high', 'xhigh', 'max'],
-    thinking: 'adaptive',
+    thinking: 'none',
   })
 })
 
@@ -103,5 +103,5 @@ test('a runtime 400 effort rejection disables effort for the session', () => {
 
 test('protocol comes from the configured compatibility provider', () => {
   process.env.CLAUDE_CODE_COMPATIBLE_API_PROVIDER = 'responses'
-  expect(getEffortCapability('claude-opus-4-8').protocol).toBe('responses')
+  expect(getEffortCapability('claude-opus-5').protocol).toBe('responses')
 })

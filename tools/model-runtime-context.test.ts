@@ -78,18 +78,6 @@ test('nested and parallel contexts retain their own routing and restore after ex
   expect(ctx.hasModelEnvironment()).toBe(false)
 })
 
-test('OAuth refresh rotation reaches sibling workers of the same credential lineage', async () => {
-  const ctx = await import('../src/utils/model/runtimeModelContext.js')
-  const old = { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: 1 }
-  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: old }))
-  const a = ctx.captureModelEnvironment()
-  const b = ctx.captureModelEnvironment()
-  ctx.runWithModelEnvironment(a, () => ctx.updateModelOAuthTokens({ accessToken: 'new-access', refreshToken: 'new-refresh', expiresAt: 999 }))
-  ctx.runWithModelEnvironment(b, () => expect(ctx.getModelOAuthTokens()?.accessToken).toBe('new-access'))
-  ctx.updateModelOAuthTokens({ accessToken: 'latest-access', refreshToken: 'latest-refresh', expiresAt: 9999 }, { accessToken: 'new-access', refreshToken: 'new-refresh' })
-  ctx.runWithModelEnvironment(a, () => expect(ctx.getModelOAuthTokens()?.accessToken).toBe('latest-access'))
-})
-
 test('worker default model does not follow later leader bootstrap overrides', async () => {
   const ctx = await import('../src/utils/model/runtimeModelContext.js')
   const { setMainLoopModelOverride } = await import('../src/bootstrap/state.js')
@@ -106,19 +94,6 @@ test('worker default model does not follow later leader bootstrap overrides', as
   setMainLoopModelOverride(undefined)
 })
 
-test('OAuth refresh reads a newer token for the same account without following a login switch', async () => {
-  const ctx = await import('../src/utils/model/runtimeModelContext.js')
-  const { saveGlobalConfig } = await import('../src/utils/config.js')
-  saveGlobalConfig(current => ({ ...current, oauthAccount: { accountUuid: 'account-a' } as any }))
-  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'account-a-old', refreshToken: 'a-refresh' } }))
-  const worker = ctx.captureModelEnvironment()
-  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'account-a-new', refreshToken: 'a-new-refresh' } }))
-  await ctx.runWithModelEnvironment(worker, async () => expect((await ctx.readUpdatedModelOAuthTokens())?.accessToken).toBe('account-a-new'))
-  saveGlobalConfig(current => ({ ...current, oauthAccount: { accountUuid: 'account-b' } as any }))
-  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'account-b', refreshToken: 'b-refresh' } }))
-  await ctx.runWithModelEnvironment(worker, async () => expect((await ctx.readUpdatedModelOAuthTokens())?.accessToken).toBe('account-a-new'))
-})
-
 test('worker defaults retain settings.model when bootstrap override is absent', async () => {
   const ctx = await import('../src/utils/model/runtimeModelContext.js')
   const { setMainLoopModelOverride } = await import('../src/bootstrap/state.js')
@@ -130,66 +105,4 @@ test('worker defaults retain settings.model when bootstrap override is absent', 
   const worker = ctx.captureModelEnvironment()
   updateSettingsForSource('userSettings', { model: 'settings-b' })
   ctx.runWithModelEnvironment(worker, () => expect(getMainLoopModel()).toBe('settings-a'))
-})
-
-test('login-managed API key stays with its worker after the leader saves another key', async () => {
-  const ctx = await import('../src/utils/model/runtimeModelContext.js')
-  const { saveApiKey, getAnthropicApiKeyWithSource } = await import('../src/utils/auth.js')
-  const { saveGlobalConfig, enableConfigs } = await import('../src/utils/config.js')
-  enableConfigs()
-  const nodeEnv = process.env.NODE_ENV
-  const ci = process.env.CI
-  try {
-    process.env.NODE_ENV = 'production'
-    delete process.env.CI
-    delete process.env.DOGE_API_KEY
-    delete process.env.ANTHROPIC_AUTH_TOKEN
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN
-    writeFileSync(join(dir, '.credentials.json'), '{}')
-    saveGlobalConfig(current => ({ ...current, customApiEndpoint: undefined, oauthAccount: undefined }))
-    await saveApiKey('fake-login-a')
-    const oldWorker = ctx.captureModelEnvironment()
-    await saveApiKey('fake-login-b')
-    const newWorker = ctx.captureModelEnvironment()
-    ctx.runWithModelEnvironment(oldWorker, () => expect(getAnthropicApiKeyWithSource().key).toBe('fake-login-a'))
-    ctx.runWithModelEnvironment(newWorker, () => expect(getAnthropicApiKeyWithSource().key).toBe('fake-login-b'))
-  } finally {
-    if (nodeEnv === undefined) delete process.env.NODE_ENV
-    else process.env.NODE_ENV = nodeEnv
-    if (ci === undefined) delete process.env.CI
-    else process.env.CI = ci
-  }
-})
-
-test('old-account worker refresh cannot overwrite the new leader account credentials', async () => {
-  const ctx = await import('../src/utils/model/runtimeModelContext.js')
-  const { saveGlobalConfig } = await import('../src/utils/config.js')
-  const { saveOAuthTokensIfNeeded } = await import('../src/utils/auth.js')
-  const { readFileSync } = await import('node:fs')
-  saveGlobalConfig(current => ({ ...current, oauthAccount: { accountUuid: 'isolated-a' } as any }))
-  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'isolated-a', refreshToken: 'a-refresh', scopes: ['user:inference'] } }))
-  const worker = ctx.captureModelEnvironment()
-  saveGlobalConfig(current => ({ ...current, oauthAccount: { accountUuid: 'isolated-b' } as any }))
-  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'isolated-b', refreshToken: 'b-refresh', scopes: ['user:inference'] } }))
-  ctx.runWithModelEnvironment(worker, () => saveOAuthTokensIfNeeded({ accessToken: 'a-refreshed', refreshToken: 'a-rotated', expiresAt: Date.now() + 100000, scopes: ['user:inference'] }))
-  expect(JSON.parse(readFileSync(join(dir, '.credentials.json'), 'utf8')).claudeAiOauth.accessToken).toBe('isolated-b')
-  ctx.runWithModelEnvironment(worker, () => expect(ctx.getModelOAuthTokens()?.accessToken).toBe('a-refreshed'))
-})
-
-test('a login change during async credential read cannot enter the old worker', async () => {
-  const ctx = await import('../src/utils/model/runtimeModelContext.js')
-  const { saveGlobalConfig } = await import('../src/utils/config.js')
-  const { getSecureStorage } = await import('../src/utils/secureStorage/index.js')
-  saveGlobalConfig(current => ({ ...current, oauthAccount: { accountUuid: 'race-a' } as any }))
-  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'race-a', refreshToken: 'race-a-refresh' } }))
-  const worker = ctx.captureModelEnvironment()
-  const storage = getSecureStorage() as any
-  const original = storage.readAsync
-  storage.readAsync = async () => {
-    saveGlobalConfig(current => ({ ...current, oauthAccount: { accountUuid: 'race-b' } as any }))
-    return { claudeAiOauth: { accessToken: 'race-b', refreshToken: 'race-b-refresh' } }
-  }
-  try {
-    await ctx.runWithModelEnvironment(worker, async () => expect((await ctx.readUpdatedModelOAuthTokens())?.accessToken).toBe('race-a'))
-  } finally { storage.readAsync = original }
 })

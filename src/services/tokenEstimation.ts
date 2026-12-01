@@ -1,3 +1,4 @@
+import { isTextOnlyModel } from '../utils/model/inputModality.js'
 import type { Anthropic } from '@anthropic-ai/sdk'
 import type { BetaMessageParam as MessageParam } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 // @aws-sdk/client-bedrock-runtime is imported dynamically in countTokensWithBedrock()
@@ -121,6 +122,11 @@ function stripToolSearchFieldsFromMessages(
   })
 }
 
+function estimateLocally(messages: MessageParam[], tools: Anthropic.Beta.Messages.BetaToolUnion[]): number {
+  return roughTokenCountEstimationForMessages(messages.map(message => ({ type: message.role, message }))) +
+    Math.ceil(JSON.stringify(tools).length / 4)
+}
+
 export async function countTokensWithAPI(
   content: string,
 ): Promise<number | null> {
@@ -144,6 +150,7 @@ export async function countMessagesTokensWithAPI(
   return withTokenCountVCR(messages, tools, async () => {
     try {
       const model = getMainLoopModel()
+      if (isTextOnlyModel(model)) return estimateLocally(messages, tools)
       const betas = getModelBetas(model)
       const containsThinking = hasThinkingBlocks(messages)
 
@@ -275,6 +282,7 @@ export async function countTokensViaHaikuFallback(
     isVertexGlobalEndpoint || isBedrockWithThinking || isVertexWithThinking
       ? getDefaultSonnetModel()
       : getSmallFastModel()
+  if (isTextOnlyModel(model) || isTextOnlyModel(getMainLoopModel())) return estimateLocally(messages, tools)
   const anthropic = await getAnthropicClient({
     maxRetries: 1,
     model,

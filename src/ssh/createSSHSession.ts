@@ -2,7 +2,6 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import { randomUUID } from 'crypto'
 import { resolve } from 'path'
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
-import { isClaudeAISubscriber } from '../utils/auth.js'
 import { isInBundledMode } from '../utils/bundledMode.js'
 import { execFileNoThrow } from '../utils/execFileNoThrow.js'
 import { getMainLoopModel } from '../utils/model/model.js'
@@ -92,7 +91,6 @@ export function createSSHRemoteEnvironment(socketPath: string): Record<string, s
   }
   if (connection.authTokenType === 'ANTHROPIC_AUTH_TOKEN') env.ANTHROPIC_AUTH_TOKEN = 'ssh-tunnel-placeholder'
   else env.DOGE_API_KEY = 'ssh-tunnel-placeholder'
-  if (isClaudeAISubscriber()) env.CLAUDE_CODE_OAUTH_TOKEN = 'ssh-tunnel-placeholder'
   return { ...env, ...remoteModelEnvironment(getModelEnvironment()) }
 }
 

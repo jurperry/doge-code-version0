@@ -22,12 +22,10 @@ afterAll(async () => {
   Object.assign(process.env, saved)
   rmSync(dir, { recursive: true, force: true })
 })
-test('worker captures CCR file fallback without an FD env and keeps inference-only source', async () => {
-  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'wrong-storage-token' } }))
-  const ctx = await import('../src/utils/model/runtimeModelContext.js')
-  const snapshot = ctx.captureModelEnvironment()
-  await ctx.runWithModelEnvironment(snapshot, async () => {
-    expect(ctx.getModelOAuthTokens()?.accessToken).toBe('ccr-file-token')
-    expect((await ctx.readUpdatedModelOAuthTokens())?.accessToken).toBe('ccr-file-token')
-  })
+test('stored and inherited Claude credentials cannot authenticate a model worker', async () => {
+  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'unused-test-token' } }))
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = 'unused-env-token'
+  const { getClaudeAIOAuthTokens, checkAndRefreshOAuthTokenIfNeeded } = await import('../src/utils/auth.js')
+  expect(getClaudeAIOAuthTokens()).toBeNull()
+  expect(await checkAndRefreshOAuthTokenIfNeeded()).toBe(false)
 })

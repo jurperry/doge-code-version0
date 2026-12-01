@@ -66,6 +66,7 @@ test('model and provider menus preserve connection identity, including same-name
     models: [{ ...first.models[1], reasoning: { ...first.models[1].reasoning, effort: { mode: 'none' } } }],
   })
   writeModelCatalog(catalog)
+  const savedConnections = readModelCatalog()!.connections
   enableConfigs()
   const profiles = catalogToEndpoint(catalog).modelProfiles!
   const firstChoice = profileSelection(profiles[0], 'm2')
@@ -83,7 +84,7 @@ test('model and provider menus preserve connection identity, including same-name
   expect(persistCatalogModelSelection(secondChoice)).toBe(true)
   const saved = readModelCatalog()!
   expect(saved.defaultModel).toEqual({ connectionId: 'c/2:x', modelId: 'm2' })
-  expect(saved.connections).toEqual(catalog.connections)
+  expect(saved.connections).toEqual(savedConnections)
 })
 
 test('projection never fabricates roles and preserves models + reasoning', () => {
@@ -232,13 +233,12 @@ test('changing connection protocol rewires/rematerializes model policies', () =>
   expect(nextTopOnly.connections[0]?.models[0]?.reasoning?.effort).toMatchObject({ field: 'reasoning_effort' })
 })
 
-test('CLI migration inference mirrors official/custom Anthropic Claude policy', () => {
-  const official = inferCatalogReasoningPolicy('anthropic', 'https://api.anthropic.com', 'claude-opus-4-8')
-  expect(official.thinking).toMatchObject({ mode: 'value', value: { type: 'adaptive' } })
-  expect(official.effort).toMatchObject({ levels: ['low', 'medium', 'high', 'xhigh', 'max'] })
-  const custom = inferCatalogReasoningPolicy('anthropic', 'https://gateway.test', 'claude-opus-4-8')
-  expect(custom.thinking).toEqual({ mode: 'none' })
-  expect(custom.effort).toMatchObject({ levels: ['low', 'medium', 'high'] })
+test('retired Claude presets leave protocol controls to the user', () => {
+  for (const base of ['https://api.anthropic.com', 'https://gateway.test']) {
+    const policy = inferCatalogReasoningPolicy('anthropic', base, 'claude-sonnet-4-5')
+    expect(policy.thinking).toEqual({ mode: 'none' })
+    expect(policy.effort).toEqual({ mode: 'none' })
+  }
 })
 
 test('duplicate connection names are normalized uniquely', () => {
