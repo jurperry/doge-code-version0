@@ -1,6 +1,7 @@
 import { dirname, sep } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import { z } from 'zod/v4'
+import { assertProjectMemoryWritePath } from '../../memdir/paths.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { diagnosticTracker } from '../../services/diagnosticTracking.js'
 import { clearDeliveredDiagnosticsForFile } from '../../services/lsp/LSPDiagnosticRegistry.js'
@@ -227,6 +228,7 @@ export const FileWriteTool = buildTool({
     parentMessage,
   ) {
     const fullFilePath = expandPath(file_path)
+    await assertProjectMemoryWritePath(fullFilePath)
     const dir = dirname(fullFilePath)
 
     // Discover skills from this file's path (fire-and-forget, non-blocking)

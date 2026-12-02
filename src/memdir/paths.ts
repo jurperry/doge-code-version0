@@ -1,6 +1,7 @@
+import { lstat } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
 import { homedir } from 'os'
-import { isAbsolute, join, normalize, sep } from 'path'
+import { isAbsolute, join, normalize, relative, sep } from 'path'
 import {
   getIsNonInteractiveSession,
   getProjectRoot,
@@ -11,6 +12,7 @@ import {
   isEnvDefinedFalsy,
   isEnvTruthy,
 } from '../utils/envUtils.js'
+import { isENOENT } from '../utils/errors.js'
 import { findCanonicalGitRoot } from '../utils/git.js'
 import { sanitizePath } from '../utils/path.js'
 import {
@@ -93,6 +95,10 @@ export function getMemoryBaseDir(): string {
 
 const AUTO_MEM_DIRNAME = 'memory'
 const AUTO_MEM_ENTRYPOINT_NAME = 'MEMORY.md'
+
+function getMemoryProjectsDir(): string {
+  return join(getMemoryBaseDir(), 'projects').normalize('NFC')
+}
 
 /**
  * Normalize and validate a candidate auto-memory directory path.
@@ -228,13 +234,49 @@ export const getAutoMemPath = memoize(
     if (override) {
       return override
     }
-    const projectsDir = join(getMemoryBaseDir(), 'projects')
     return (
-      join(projectsDir, sanitizePath(getAutoMemBase()), AUTO_MEM_DIRNAME) + sep
-    ).normalize('NFC')
+      join(
+        getMemoryProjectsDir(),
+        sanitizePath(getAutoMemBase()),
+        AUTO_MEM_DIRNAME,
+      ) + sep
+    )
   },
   () => getProjectRoot(),
 )
+
+/**
+ * Only the session's resolved memory path may initialize a project directory.
+ * A mistyped encoded path otherwise creates a second project with no transcript.
+ */
+export async function assertProjectMemoryWritePath(
+  absolutePath: string,
+): Promise<void> {
+  const projectsDir = getMemoryProjectsDir()
+  const fromProjects = relative(projectsDir, absolutePath)
+  if (isAbsolute(fromProjects)) return
+  const [project, folder] = fromProjects.split(sep, 2)
+  const memoryFolder = process.platform === 'win32' ? folder?.toLowerCase() : folder
+  if (!project || project === '..' || memoryFolder !== AUTO_MEM_DIRNAME) return
+
+  const memoryDir = getAutoMemPath()
+  const fromMemory = relative(memoryDir, absolutePath)
+  if (
+    !isAbsolute(fromMemory) &&
+    fromMemory !== '..' &&
+    !fromMemory.startsWith(`..${sep}`)
+  ) return
+
+  // An established project may be edited explicitly through normal tool permissions.
+  try {
+    if ((await lstat(join(projectsDir, project))).isDirectory()) return
+  } catch (error) {
+    if (!isENOENT(error)) throw error
+  }
+  throw new Error(
+    `Cannot create cross-session memory in an unrecognized project directory. Use the current project's exact memory directory: ${memoryDir}`,
+  )
+}
 
 /**
  * Returns the daily log file path for the given date (defaults to today).
