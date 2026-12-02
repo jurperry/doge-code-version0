@@ -1,5 +1,5 @@
 /**
- * Input-precondition guard for the bound HWND (Windows Computer Use).
+ * Input-precondition guard and foreground activation for Windows Computer Use.
  *
  * 输入动作分两类传输：
  *  - SendMessage（HWND 绑定，后台安全）→ 仅需存活检查；窗口被关闭后
@@ -9,15 +9,29 @@
  *    不在前台时等于往别的应用里点击/打字。
  *
  * 输入前通过 FFI 快速检查，在实际派发的进程中复查身份与焦点。
- * 只有显式激活窗口才尝试恢复和置前。
+ * 显式激活窗口时采用三段式无副作用置前：直调 SetForegroundWindow →
+ * IsHungAppWindow 守卫 + 双端 AttachThreadInput + 异步 SetWindowPos →
+ * 零位移 SendInput(MOUSEEVENTF_MOVE) 兜底，不发送任何键盘/Alt 事件。
  */
 
-import { ensureElevatedPowerShell, runComputerUsePowerShellSync as runPowerShellSync, runElevatedPowerShell } from './elevatedPowerShell.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { ensureElevatedPowerShell, runElevatedPowerShell } from './elevatedPowerShell.js'
 import { getCurrentProcessIL, getProcessIL, needsElevatedHelper } from './elevation.js'
-import { runPowerShell } from './powerShell.js'
-import { foregroundWindow, isWindowForeground, isWindowMinimized, windowProcessId, windowText } from './nativeWindows.js'
+import { windowsActionSignal } from './powerShell.js'
+import {
+  foregroundWindow,
+  isWindowForeground,
+  isWindowMinimized,
+  pidsForProcessName,
+  restoreWindowAsync,
+  tryForegroundWindowAttached,
+  tryForegroundWindowDirect,
+  tryForegroundWindowWithInputNudge,
+  windowProcessId,
+  windowText,
+} from './nativeWindows.js'
 
-// ── C# P/Invoke helper ──────────────────────────────────────────────────────
+// ── C# P/Invoke helper (used by elevated broker and require-foreground scripts) ──
 
 const GUARD_TYPES = `
 Add-Type @'
@@ -27,7 +41,9 @@ using System.Text;
 public class CuGuard {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -35,11 +51,24 @@ public class CuGuard {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+    [StructLayout(LayoutKind.Explicit)]
+    struct CuFgInput {
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(8)] public CuFgMouseInput mi;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct CuFgMouseInput {
+        public int dx, dy;
+        public uint mouseData, dwFlags, time;
+        public IntPtr extra;
+    }
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern uint SendInput(uint n, CuFgInput[] inputs, int cbSize);
     public const uint GA_ROOT = 2;
 
     public static bool IsFg(IntPtr target) {
         IntPtr fg = GetForegroundWindow();
-        return fg == target || GetAncestor(fg, GA_ROOT) == target;
+        return fg != IntPtr.Zero && (fg == target || GetAncestor(fg, GA_ROOT) == target);
     }
     public static string FgTitle() {
         IntPtr fg = GetForegroundWindow();
@@ -49,24 +78,40 @@ public class CuGuard {
         return sb.ToString();
     }
     public static bool TryForeground(IntPtr target) {
-        if (IsFg(target) || SetForegroundWindow(target)) return true;
-        // SetForegroundWindow is refused unless the caller is/recently was the
-        // foreground process. Attaching to the current foreground thread's
-        // input queue makes us eligible — the classic workaround (pywinauto /
-        // AutoHotkey use the same trick).
+        const uint SWP_RAISE_ASYNC = 0x4003; // SWP_NOSIZE | SWP_NOMOVE | SWP_ASYNCWINDOWPOS
+        if (IsFg(target)) return true;
+        if (SetForegroundWindow(target) && IsFg(target)) return true;
+        if (IsHungAppWindow(target)) return false;
+
+        // Attach to both the current foreground thread and the target window's
+        // thread so async SetWindowPos + SetForegroundWindow can cross Windows'
+        // foreground lock without injecting keyboard events.
         uint dummy;
         IntPtr fg = GetForegroundWindow();
-        uint fgTid = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out dummy);
+        uint fgTid = fg == IntPtr.Zero || IsHungAppWindow(fg) ? 0 : GetWindowThreadProcessId(fg, out dummy);
+        uint targetTid = GetWindowThreadProcessId(target, out dummy);
         uint ourTid = GetCurrentThreadId();
-        bool attached = false;
-        if (fgTid != 0 && fgTid != ourTid) {
-            attached = AttachThreadInput(ourTid, fgTid, true);
-        }
+        bool attachedFg = false;
+        bool attachedTarget = false;
         try {
+            attachedFg = fgTid != 0 && fgTid != ourTid && AttachThreadInput(ourTid, fgTid, true);
+            attachedTarget = targetTid != 0 && targetTid != ourTid && targetTid != fgTid && AttachThreadInput(ourTid, targetTid, true);
+            SetWindowPos(target, IntPtr.Zero, 0, 0, 0, 0, SWP_RAISE_ASYNC);
             SetForegroundWindow(target);
         } finally {
-            if (attached) AttachThreadInput(ourTid, fgTid, false);
+            if (attachedTarget) AttachThreadInput(ourTid, targetTid, false);
+            if (attachedFg) AttachThreadInput(ourTid, fgTid, false);
         }
+        if (IsFg(target)) return true;
+
+        // Best-effort fallback when AttachThreadInput is refused: a zero-displacement
+        // mouse move avoids moving the pointer or injecting Alt/key events.
+        var nudge = new CuFgInput[] {
+            new CuFgInput { type = 0, mi = new CuFgMouseInput { dwFlags = 0x0001 } }
+        };
+        SendInput(1, nudge, Marshal.SizeOf(typeof(CuFgInput)));
+        SetWindowPos(target, IntPtr.Zero, 0, 0, 0, 0, SWP_RAISE_ASYNC);
+        SetForegroundWindow(target);
         return IsFg(target);
     }
 }
@@ -92,7 +137,9 @@ export function buildEnsureWindowScript(
     ? `
 if ([CuGuard]::IsIconic([IntPtr]${hwnd})) {
     [CuGuard]::ShowWindowAsync([IntPtr]${hwnd}, 9) | Out-Null
-    Start-Sleep -Milliseconds 250
+    for (\$w = 0; \$w -lt 20 -and [CuGuard]::IsIconic([IntPtr]${hwnd}); \$w++) {
+        Start-Sleep -Milliseconds 25
+    }
 }
 \$ok = \$false
 for (\$i = 0; \$i -lt 3 -and -not \$ok; \$i++) {
@@ -100,9 +147,11 @@ for (\$i = 0; \$i -lt 3 -and -not \$ok; \$i++) {
     [CuGuard]::GetWindowThreadProcessId([IntPtr]${hwnd}, [ref]\$currentPid) | Out-Null
     if (\$currentPid -ne ${expectedPid}) { 'PIDMISMATCH|' + \$currentPid; return }
     `}
-    \$ok = [CuGuard]::TryForeground([IntPtr]${hwnd})
-    Start-Sleep -Milliseconds 100
-    \$ok = [CuGuard]::IsFg([IntPtr]${hwnd}) -and -not [CuGuard]::IsIconic([IntPtr]${hwnd})
+    \$ok = [CuGuard]::TryForeground([IntPtr]${hwnd}) -and -not [CuGuard]::IsIconic([IntPtr]${hwnd})
+    for (\$w = 0; \$w -lt 4 -and -not \$ok; \$w++) {
+        Start-Sleep -Milliseconds 30
+        \$ok = [CuGuard]::IsFg([IntPtr]${hwnd}) -and -not [CuGuard]::IsIconic([IntPtr]${hwnd})
+    }
 }
 if (\$ok) { 'OK' } else { 'NOFG|' + [CuGuard]::FgTitle() }
 `
@@ -156,21 +205,65 @@ export function parseEnsureOutput(raw: string): EnsureWindowResult {
   return { status: 'dead' }
 }
 
-// ── Guard entry point ───────────────────────────────────────────────────────
+// ── Guard & activation entry points ─────────────────────────────────────────
 
-/** Foreground the observed window in the same integrity context used for its input. */
+async function waitForForeground(hwnd: number, pid: number, attempts: number, stepMs: number, signal?: AbortSignal): Promise<boolean> {
+  for (let i = 0; i < attempts; i++) {
+    if (windowProcessId(hwnd) !== pid) return false
+    if (isWindowForeground(hwnd) && !isWindowMinimized(hwnd)) return true
+    await delay(stepMs, undefined, { signal })
+  }
+  return windowProcessId(hwnd) === pid && isWindowForeground(hwnd) && !isWindowMinimized(hwnd)
+}
+
+async function activateLocallyViaFfi(hwnd: number, pid: number, signal?: AbortSignal): Promise<boolean> {
+  if (isWindowMinimized(hwnd)) {
+    restoreWindowAsync(hwnd)
+    for (let w = 0; w < 20 && isWindowMinimized(hwnd); w++) {
+      if (windowProcessId(hwnd) !== pid) return false
+      await delay(25, undefined, { signal })
+    }
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    signal?.throwIfAborted()
+    if (windowProcessId(hwnd) !== pid) return false
+    if (tryForegroundWindowDirect(hwnd) && !isWindowMinimized(hwnd) && windowProcessId(hwnd) === pid) return true
+    if (await waitForForeground(hwnd, pid, 1, 20, signal)) return true
+    if (windowProcessId(hwnd) !== pid) return false
+    if (tryForegroundWindowAttached(hwnd) && !isWindowMinimized(hwnd) && windowProcessId(hwnd) === pid) return true
+    if (await waitForForeground(hwnd, pid, 2, 25, signal)) return true
+    if (windowProcessId(hwnd) !== pid) return false
+    if (tryForegroundWindowWithInputNudge(hwnd) && !isWindowMinimized(hwnd) && windowProcessId(hwnd) === pid) return true
+    if (await waitForForeground(hwnd, pid, 4, 30, signal)) return true
+  }
+  return windowProcessId(hwnd) === pid && isWindowForeground(hwnd) && !isWindowMinimized(hwnd)
+}
+
+/** Foreground the observed window in the appropriate integrity context. */
 export async function activateObservedWindow(hwnd: number, pid: number, signal?: AbortSignal): Promise<boolean> {
   if (!Number.isSafeInteger(hwnd) || hwnd <= 0 || !Number.isSafeInteger(pid) || pid <= 0) return false
+  signal ??= windowsActionSignal.getStore()
   signal?.throwIfAborted()
   if (windowProcessId(hwnd) !== pid) return false
   if (isWindowForeground(hwnd) && !isWindowMinimized(hwnd)) return true
-  const elevated = needsElevatedHelper(getCurrentProcessIL(), getProcessIL(pid))
-  if (elevated) await ensureElevatedPowerShell(signal)
+
+  const currentIL = getCurrentProcessIL()
+  const targetElevated = needsElevatedHelper(currentIL, getProcessIL(pid))
+
+  if (!targetElevated) {
+    if (await activateLocallyViaFfi(hwnd, pid, signal) && windowProcessId(hwnd) === pid) return true
+    if (windowProcessId(hwnd) !== pid) return false
+    // If local activation failed while a higher-integrity window owns the
+    // foreground, UIPI blocked AttachThreadInput/SendInput; escalate via broker.
+    const fgPid = windowProcessId(foregroundWindow())
+    if (!fgPid || !needsElevatedHelper(currentIL, getProcessIL(fgPid))) return false
+  }
+
+  await ensureElevatedPowerShell(signal)
   signal?.throwIfAborted()
   if (windowProcessId(hwnd) !== pid) return false
-  const run = elevated ? runElevatedPowerShell : runPowerShell
-  const result = await run(buildEnsureWindowScript(hwnd, true, pid), 4000, undefined, signal)
-  return parseEnsureOutput(result).status === 'ok' && windowProcessId(hwnd) === pid && isWindowForeground(hwnd)
+  const result = await runElevatedPowerShell(buildEnsureWindowScript(hwnd, true, pid), 8000, undefined, signal)
+  return parseEnsureOutput(result).status === 'ok' && windowProcessId(hwnd) === pid && isWindowForeground(hwnd) && !isWindowMinimized(hwnd)
 }
 
 export function ensureInputWindow(hwnd: number, needForeground: boolean, expectedPid?: number): EnsureWindowResult {
@@ -186,14 +279,5 @@ export function ensureInputWindow(hwnd: number, needForeground: boolean, expecte
 
 /** PIDs whose process name equals `name` (case-insensitive, no .exe). */
 export function getPidsForProcessName(name: string): number[] {
-  const safe = name.replace(/'/g, "''")
-  if (!safe.trim()) return []
-  try {
-    return runPowerShellSync(`Get-Process | Where-Object { $_.ProcessName -eq '${safe}' } | ForEach-Object { $_.Id }`, 8000)
-      .split('\n')
-      .map(s => Number(s.trim()))
-      .filter(n => Number.isInteger(n) && n > 0)
-  } catch {
-    return []
-  }
+  return pidsForProcessName(name)
 }

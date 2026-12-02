@@ -160,12 +160,19 @@
 2. 解决方法：后台 shell 保留近期终态以供 TaskOutput 读取，SDK 独立发布终态，模型从命令队列接收首次输出与完成通知；`query.ts` 跳过所有 `desktopSupplement` 消息、`print.ts` 在其待发时不扣留上轮 `result`，使桌面排队发送（`next`）与立即发送（`now`）一律在同一会话上下文中开启独立新回合（前者等当前回合完成，后者立即中止当前查询插队）；GPT Responses 自动策略仅向官方 `https://api.openai.com` 请求摘要，旧自动配置随目录加载更新。
 3. 代码位置：`src/tasks/LocalShellTask/`、`src/utils/task/framework.ts`、`src/utils/sdkEventQueue.ts`、`src/tools/TaskOutputTool/`、`src/cli/print.ts`、`src/query.ts`、`src/QueryEngine.ts`、`src/types/textInputTypes.ts`、`src/utils/model/{modelPresets,legacyReasoningDefaults}.ts`。
 
+### 2026-12-02 Windows Computer Use 通用 DPI 截图归一化与前景锁置前修复（2.1.364）
+
+1. 遇到问题：150% 等非 100% DPI 缩放下，`windowCapture.ts` 仅硬编码白名单归一化 `MainWindow` 与 `WindowsForms10.*`，导致 Python Tkinter/PyQt 等其他 DPI-unaware 窗口 `PrintWindow` 截图仅渲染在左上角逻辑尺寸、右下方残留大片黑边；另当 Windows 前景锁生效（如 `ForegroundLockTimeoutMs = 2147483647`）或前台为高完整性窗口时，`CuGuard.TryForeground` 仅做单向 `AttachThreadInput(ourTid, fgTid)` 且缺 `BringWindowToTop` 与无副作用解锁兜底，`activateObservedWindow` 也未考虑前台完整性级别，导致 `open_application` 与 `activate_window` 无法将窗口置前。
+2. 解决方法：移除 `windowCapture.ts` 类名白名单，改为基于 `SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd))` 获取窗口自身逻辑尺寸，并在 `PrintWindow` 前于预期绘制区外写入双色棋盘格哨兵像素、捕获后校验外区 100% 未触碰才裁剪放大（以 `Format32bppRgb`、`SourceCopy` 与 `WrapMode.TileFlipXY` 避免零 Alpha GDI 表面发黑与边缘渗色），既通用覆盖全部 DPI-unaware 及跨高 DPI 屏的 system-aware 窗口，又对已铺满物理画布的特例窗口零误裁；在 `nativeWindows.ts` 与 `windowGuard.ts` 实现三段式无副作用置前（直调 `SetForegroundWindow` → `IsHungAppWindow` 守卫 + 双端 `AttachThreadInput(ourTid, fgTid/targetTid)` + 异步 `SetWindowPos` → 零位移 `SendInput(MOUSEEVENTF_MOVE, 0, 0)` 兜底，不发送键盘/Alt 事件），普通目标走 `bun:ffi` 本地执行并在被高完整性前台拦截时升级走提权助手，同时保留 `windowsActionSignal` 取消传播，`openObservedWindow` 对新启动窗口增加一次短暂重试，`getPidsForProcessName` 改走原生 `CreateToolhelp32Snapshot`。
+3. 代码位置：`src/utils/computerUse/win32/{windowCapture,windowCapture.test,nativeWindows,windowGuard,windowGuard.test}.ts`、`src/utils/computerUse/platforms/win32.ts`、`docs/COMPUTER_USE.md`。
+
 ## §2 版本里程碑索引
 
 ### 2.1 2.1.34x 近期
 
 | 版本 | 里程碑 |
 |---|---|
+| 2.1.364 | 12-02 Windows CU 移除类名白名单改为通用 DPI 上下文+外部哨兵截图归一化；三段式无副作用置前修复前景锁下 `open_application`/`activate_window` 无法前台化。 |
 | 2.1.363 | 12-02 后台命令终态推送与读取、桌面进行中发送（排队/立即发送）统一独立成轮、Responses 摘要按端点推断。 |
 | 2.1.362 | 12-01 模型输入模态本地拦截（含 SSH 代理）、思考预设收敛至 2026-07 后模型、移除第一方 Claude AI OAuth 登录与订阅者分支。 |
 | 2.1.361 | 11-27 SSH 文件通道的项目管理：项目目录标记、git 顶层目录、归档与删除；安装源码分发收进仓库（`doge-code-install/`）并在分支结束时同步。 |

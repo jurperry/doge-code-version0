@@ -28,13 +28,19 @@ function loadWindows() {
     GetAwarenessFromDpiAwarenessContext: { args: ['isize'], returns: 'i32' },
     IsWindowVisible: { args: ['isize'], returns: 'i32' },
     IsIconic: { args: ['isize'], returns: 'i32' },
+    IsHungAppWindow: { args: ['isize'], returns: 'i32' },
     GetWindowLongW: { args: ['isize', 'i32'], returns: 'i32' },
     ShowWindowAsync: { args: ['isize', 'i32'], returns: 'i32' },
+    SetForegroundWindow: { args: ['isize'], returns: 'i32' },
+    SetWindowPos: { args: ['isize', 'isize', 'i32', 'i32', 'i32', 'i32', 'u32'], returns: 'i32' },
+    AttachThreadInput: { args: ['u32', 'u32', 'i32'], returns: 'i32' },
+    SendInput: { args: ['u32', 'ptr', 'i32'], returns: 'u32' },
   }).symbols
   const kernel = dlopen('kernel32.dll', {
     OpenProcess: { args: ['u32', 'i32', 'u32'], returns: 'isize' },
     CloseHandle: { args: ['isize'], returns: 'i32' },
     GetCurrentProcess: { args: [], returns: 'isize' },
+    GetCurrentThreadId: { args: [], returns: 'u32' },
     LocalFree: { args: ['isize'], returns: 'isize' },
     GetLastError: { args: [], returns: 'u32' },
     QueryFullProcessImageNameW: { args: ['isize', 'u32', 'ptr', 'ptr'], returns: 'i32' },
@@ -312,6 +318,80 @@ export function requestWindowMinimize(hwnd: number, pid: number): void {
 
 export function isWindowMinimized(hwnd: number): boolean {
   return windows().user.IsIconic(hwnd) !== 0
+}
+
+export function restoreWindowAsync(hwnd: number): boolean {
+  const SW_RESTORE = 9
+  return windows().user.ShowWindowAsync(hwnd, SW_RESTORE) !== 0
+}
+
+export function tryForegroundWindowDirect(hwnd: number): boolean {
+  if (isWindowForeground(hwnd)) return true
+  windows().user.SetForegroundWindow(hwnd)
+  return isWindowForeground(hwnd)
+}
+
+const SWP_RAISE_ASYNC = 0x4003 // SWP_NOSIZE | SWP_NOMOVE | SWP_ASYNCWINDOWPOS
+
+export function tryForegroundWindowAttached(hwnd: number): boolean {
+  if (isWindowForeground(hwnd)) return true
+  const { user, kernel } = windows()
+  if (user.IsHungAppWindow(hwnd) !== 0) return false
+  const pidBuf = Buffer.alloc(4)
+  const fg = foregroundWindow()
+  const fgTid = fg && user.IsHungAppWindow(fg) === 0 ? user.GetWindowThreadProcessId(fg, pidBuf) : 0
+  const targetTid = user.GetWindowThreadProcessId(hwnd, pidBuf)
+  const ourTid = kernel.GetCurrentThreadId()
+  let attachedFg = false
+  let attachedTarget = false
+  try {
+    attachedFg = fgTid !== 0 && fgTid !== ourTid && user.AttachThreadInput(ourTid, fgTid, 1) !== 0
+    attachedTarget = targetTid !== 0 && targetTid !== ourTid && targetTid !== fgTid && user.AttachThreadInput(ourTid, targetTid, 1) !== 0
+    user.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_RAISE_ASYNC)
+    user.SetForegroundWindow(hwnd)
+  } finally {
+    if (attachedTarget) user.AttachThreadInput(ourTid, targetTid, 0)
+    if (attachedFg) user.AttachThreadInput(ourTid, fgTid, 0)
+  }
+  return isWindowForeground(hwnd)
+}
+
+/** Best-effort fallback: zero-displacement mouse move without moving the pointer or injecting keys. */
+export function tryForegroundWindowWithInputNudge(hwnd: number): boolean {
+  if (isWindowForeground(hwnd)) return true
+  const { user } = windows()
+  if (user.IsHungAppWindow(hwnd) !== 0) return false
+  // Win64 INPUT struct (40 bytes): type=INPUT_MOUSE(0) at 0, mi.dwFlags=MOUSEEVENTF_MOVE(0x0001) at 20.
+  const input = Buffer.alloc(40)
+  input.writeUInt32LE(0, 0)
+  input.writeUInt32LE(0x0001, 20)
+  user.SendInput(1, input, input.length)
+  user.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_RAISE_ASYNC)
+  user.SetForegroundWindow(hwnd)
+  return isWindowForeground(hwnd)
+}
+
+export function pidsForProcessName(name: string): number[] {
+  const target = name.trim().toLowerCase().replace(/\.exe$/i, '')
+  if (!target) return []
+  const { kernel } = windows()
+  const snapshot = kernel.CreateToolhelp32Snapshot(2, 0) // TH32CS_SNAPPROCESS
+  if (Number(snapshot) === -1) return []
+  const pids: number[] = []
+  try {
+    const entry = Buffer.alloc(568) // PROCESSENTRY32W on Win64; szExeFile starts at offset 44
+    entry.writeUInt32LE(entry.length)
+    for (let found = kernel.Process32FirstW(snapshot, entry); found; found = kernel.Process32NextW(snapshot, entry)) {
+      let end = 44
+      while (end + 1 < entry.length && entry.readUInt16LE(end) !== 0) end += 2
+      const exe = entry.toString('utf16le', 44, end).toLowerCase().replace(/\.exe$/i, '')
+      if (exe === target) {
+        const pid = entry.readUInt32LE(8)
+        if (pid > 0) pids.push(pid)
+      }
+    }
+  } finally { kernel.CloseHandle(snapshot) }
+  return pids
 }
 
 export function isWindowClientPoint(hwnd: number, x: number, y: number): boolean {
