@@ -1525,10 +1525,18 @@ export async function minimizeAllWindows(signal?: AbortSignal) {
   return { requested: before.length, ...status }
 }
 
-async function openObservedWindow(hwnd: number, pid: number, appId: string, signal?: AbortSignal): Promise<void> {
+async function openObservedWindow(hwnd: number, pid: number, appId: string, signal?: AbortSignal, newlyLaunched = false): Promise<void> {
+  signal ??= windowsActionSignal.getStore()
   signal?.throwIfAborted()
   bindWindow(hwnd, pid, appId)
-  if (await activateObservedWindow(hwnd, pid, signal)) explicitlyActivatedPid = pid
+  let activated = await activateObservedWindow(hwnd, pid, signal)
+  if (!activated && newlyLaunched && windowProcessId(hwnd) === pid) {
+    // Newly created GUI windows (e.g. Python Tk/Qt) may still be settling their
+    // message loop right after appearing in EnumWindows; retry activation once.
+    await delay(200, undefined, { signal })
+    activated = await activateObservedWindow(hwnd, pid, signal)
+  }
+  if (activated) explicitlyActivatedPid = pid
   await prepareWindowsTarget(signal)
   if (boundHwnd !== hwnd || windowProcessId(hwnd) !== pid) {
     throw new Error('The opened application did not retain a valid window binding. Inspect the current target before continuing.')
@@ -1581,7 +1589,7 @@ const apps: AppsPlatform = {
     }
     const selected = candidate ?? (exactExe ? await launchExactExecutable(name, signal) : undefined)
     if (selected) {
-      await openObservedWindow(selected.hwnd, selected.pid, name, signal)
+      await openObservedWindow(selected.hwnd, selected.pid, name, signal, !candidate)
       return
     }
 
@@ -1734,7 +1742,7 @@ Write-Host "$hwnd|$hwndPid"
     const hwnd = Number(parts[0])
     const pid = Number(parts[1])
     if (hwnd > 0) {
-      await openObservedWindow(hwnd, pid, name, signal)
+      await openObservedWindow(hwnd, pid, name, signal, true)
     }
   },
 

@@ -3,20 +3,27 @@
  * Captures windows even when occluded or minimized.
  *
  * Per-monitor-v2 DPI awareness keeps window rectangles in physical pixels.
- * Verified PopCap/WinForms DPI-unaware windows can render into a logical-sized
- * corner of that physical bitmap; only those captures are normalized.
+ * DPI-unaware windows (and system-aware windows on a higher-DPI monitor) render
+ * into their own logical-sized corner of the physical PrintWindow bitmap.
+ * Rather than hardcoding window-class allowlists, we compute the window's own
+ * DPI-context rectangle and verify with an outer-margin checkerboard sentinel
+ * that PrintWindow left the scaled margin untouched before normalizing.
  */
 
 import { runComputerUsePowerShell } from './elevatedPowerShell.js'
 import { isWindowMinimized } from './nativeWindows.js'
 import { windowsActionSignal } from './powerShell.js'
 
-const NORMALIZE_UNAWARE_CAPTURE_CS = `
+const NORMALIZE_DPI_SCALED_CAPTURE_CS = `
+    const int SentinelA = 0x0013375A;
+    const int SentinelB = 0x00A57331;
+
     static void GetCaptureDpi(IntPtr hwnd, out uint dpiX, out uint dpiY) {
         dpiX = 96;
         dpiY = 96;
         IntPtr context = GetWindowDpiAwarenessContext(hwnd);
-        if (GetAwarenessFromDpiAwarenessContext(context) != 0) return;
+        int awareness = GetAwarenessFromDpiAwarenessContext(context);
+        if (awareness != 0 && awareness != 1) return;
         IntPtr monitor = MonitorFromWindow(hwnd, 2);
         int hr = GetDpiForMonitor(monitor, 0, out dpiX, out dpiY);
         if (hr != 0 || dpiX == 0 || dpiY == 0) {
@@ -24,26 +31,137 @@ const NORMALIZE_UNAWARE_CAPTURE_CS = `
         }
     }
 
-    static Bitmap NormalizeUnawareCapture(IntPtr hwnd, Bitmap bmp, uint dpiX, uint dpiY) {
+    static bool ResolveLogicalCaptureSize(
+        IntPtr hwnd, int physW, int physH, uint monitorDpiX, uint monitorDpiY,
+        out int sourceW, out int sourceH) {
+        sourceW = physW;
+        sourceH = physH;
         IntPtr context = GetWindowDpiAwarenessContext(hwnd);
-        if (GetAwarenessFromDpiAwarenessContext(context) != 0) return bmp;
-        StringBuilder className = new StringBuilder(256);
-        GetClassName(hwnd, className, className.Capacity);
-        string name = className.ToString();
-        if (name != "MainWindow" && !name.StartsWith("WindowsForms10.", StringComparison.OrdinalIgnoreCase)) return bmp;
-        int sourceW = Math.Max(1, (int)Math.Round(bmp.Width * 96.0 / dpiX));
-        int sourceH = Math.Max(1, (int)Math.Round(bmp.Height * 96.0 / dpiY));
-        if (sourceW >= bmp.Width && sourceH >= bmp.Height) return bmp;
+        if (context == IntPtr.Zero) return false;
+        int awareness = GetAwarenessFromDpiAwarenessContext(context);
+        if (awareness != 0 && awareness != 1) return false;
 
-        Bitmap normalized = new Bitmap(bmp.Width, bmp.Height);
+        int ctxW = 0, ctxH = 0;
+        IntPtr previous = SetThreadDpiAwarenessContext(context);
+        if (previous != IntPtr.Zero) {
+            try {
+                RECT logicalRect;
+                if (GetWindowRect(hwnd, out logicalRect)) {
+                    ctxW = logicalRect.R - logicalRect.L;
+                    ctxH = logicalRect.B - logicalRect.T;
+                }
+            } finally {
+                SetThreadDpiAwarenessContext(previous);
+            }
+        }
+
+        if (ctxW > 0 && ctxH > 0 && ctxW <= physW && ctxH <= physH) {
+            if (ctxW >= physW && ctxH >= physH) return false;
+            sourceW = ctxW;
+            sourceH = ctxH;
+            return true;
+        }
+
+        uint winDpi = awareness == 0 ? 96u : GetDpiForWindow(hwnd);
+        if (winDpi == 0 || (monitorDpiX <= winDpi && monitorDpiY <= winDpi)) return false;
+        int scaledW = Math.Max(1, Math.Min(physW, (int)Math.Round(physW * (double)winDpi / monitorDpiX)));
+        int scaledH = Math.Max(1, Math.Min(physH, (int)Math.Round(physH * (double)winDpi / monitorDpiY)));
+        if (scaledW >= physW && scaledH >= physH) return false;
+        sourceW = scaledW;
+        sourceH = scaledH;
+        return true;
+    }
+
+    static void FillOuterSentinel(Bitmap bmp, int sourceW, int sourceH) {
+        int w = bmp.Width, h = bmp.Height;
+        BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
         try {
+            int[] row = new int[w];
+            for (int y = 0; y < h; y++) {
+                int startX = y < sourceH ? sourceW : 0;
+                int count = w - startX;
+                if (count <= 0) continue;
+                for (int i = 0; i < count; i++) {
+                    row[i] = ((startX + i + y) & 1) == 0 ? SentinelA : SentinelB;
+                }
+                Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, y * data.Stride + startX * 4), count);
+            }
+        } finally {
+            bmp.UnlockBits(data);
+        }
+    }
+
+    static bool IsOuterSentinelUntouched(Bitmap bmp, int sourceW, int sourceH) {
+        int w = bmp.Width, h = bmp.Height;
+        int probeX = (w - sourceW > 2) ? (sourceW + 2) : sourceW;
+        int probeY = (h - sourceH > 2) ? (sourceH + 2) : sourceH;
+        BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        long probed = 0;
+        try {
+            int[] row = new int[w];
+            for (int y = 0; y < h; y++) {
+                int startX = y < probeY ? probeX : 0;
+                if (startX >= w) continue;
+                Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, w);
+                for (int x = startX; x < w; x++) {
+                    int expected = ((x + y) & 1) == 0 ? SentinelA : SentinelB;
+                    if (row[x] != expected) return false;
+                    probed++;
+                }
+            }
+        } finally {
+            bmp.UnlockBits(data);
+        }
+        return probed > 0;
+    }
+
+    static void ClearRemainingOuterSentinel(Bitmap bmp, int sourceW, int sourceH) {
+        int w = bmp.Width, h = bmp.Height;
+        BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+        try {
+            int[] row = new int[w];
+            for (int y = 0; y < h; y++) {
+                int startX = y < sourceH ? sourceW : 0;
+                if (startX >= w) continue;
+                IntPtr rowPtr = IntPtr.Add(data.Scan0, y * data.Stride);
+                Marshal.Copy(rowPtr, row, 0, w);
+                bool dirty = false;
+                for (int x = startX; x < w; x++) {
+                    int expected = ((x + y) & 1) == 0 ? SentinelA : SentinelB;
+                    if (row[x] == expected) {
+                        row[x] = 0;
+                        dirty = true;
+                    }
+                }
+                if (dirty) Marshal.Copy(row, 0, rowPtr, w);
+            }
+        } finally {
+            bmp.UnlockBits(data);
+        }
+    }
+
+    static Bitmap NormalizeScaledCapture(Bitmap bmp, int sourceW, int sourceH) {
+        if (!IsOuterSentinelUntouched(bmp, sourceW, sourceH)) {
+            ClearRemainingOuterSentinel(bmp, sourceW, sourceH);
+            return bmp;
+        }
+        int srcW = Math.Min(sourceW, bmp.Width);
+        int srcH = Math.Min(sourceH, bmp.Height);
+        Bitmap normalized = new Bitmap(bmp.Width, bmp.Height, PixelFormat.Format32bppRgb);
+        try {
+            using (Bitmap cropped = bmp.Clone(new Rectangle(0, 0, srcW, srcH), PixelFormat.Format32bppRgb))
+            using (ImageAttributes attrs = new ImageAttributes())
             using (Graphics g = Graphics.FromImage(normalized)) {
+                attrs.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+                g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
                 g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
                 g.DrawImage(
-                    bmp,
+                    cropped,
                     new Rectangle(0, 0, normalized.Width, normalized.Height),
-                    new Rectangle(0, 0, Math.Min(sourceW, bmp.Width), Math.Min(sourceH, bmp.Height)),
-                    GraphicsUnit.Pixel);
+                    0, 0, srcW, srcH,
+                    GraphicsUnit.Pixel,
+                    attrs);
             }
         } catch {
             normalized.Dispose();
@@ -69,7 +187,6 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing @'
 using System;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Drawing;
 using System.Drawing.Imaging;
 public class WinCapH {
@@ -86,6 +203,8 @@ public class WinCapH {
     [DllImport("user32.dll")]
     static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")]
+    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")]
     static extern IntPtr GetThreadDpiAwarenessContext();
     [DllImport("user32.dll")]
     static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
@@ -100,8 +219,8 @@ public class WinCapH {
     public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
     [DllImport("user32.dll")]
     public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-    public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
     [DllImport("shcore.dll")]
@@ -120,7 +239,7 @@ public class WinCapH {
         public POINT MinPosition, MaxPosition;
         public RECT NormalPosition;
     }
-${NORMALIZE_UNAWARE_CAPTURE_CS}
+${NORMALIZE_DPI_SCALED_CAPTURE_CS}
     public static string Capture(IntPtr hwnd, uint expectedPid, bool allowPlacementChange) {
         SetProcessDPIAware();
         if (!IsWindow(hwnd)) return "NOT_FOUND";
@@ -180,13 +299,18 @@ ${NORMALIZE_UNAWARE_CAPTURE_CS}
             int w = r.R - r.L; int h = r.B - r.T;
             if (w <= 0 || h <= 0) return "INVALID_SIZE";
 
-            bmp = new Bitmap(w, h);
+            int sourceW, sourceH;
+            bool probeScaled = ResolveLogicalCaptureSize(hwnd, w, h, dpiX, dpiY, out sourceW, out sourceH);
+
+            bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            if (probeScaled) FillOuterSentinel(bmp, sourceW, sourceH);
+
             g = Graphics.FromImage(bmp);
             hdc = g.GetHdc();
             if (!PrintWindow(hwnd, hdc, 2)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             g.ReleaseHdc(hdc); hdc = IntPtr.Zero;
             g.Dispose(); g = null;
-            bmp = NormalizeUnawareCapture(hwnd, bmp, dpiX, dpiY);
+            if (probeScaled) bmp = NormalizeScaledCapture(bmp, sourceW, sourceH);
 
             using (var data = new System.IO.MemoryStream()) {
                 bmp.Save(data, ImageFormat.Jpeg);
@@ -202,10 +326,14 @@ ${NORMALIZE_UNAWARE_CAPTURE_CS}
 '@
 `
 
+export function buildCaptureByHwndScript(hwnd: number, expectedPid?: number, minimized = false): string {
+  return `${CAPTURE_BY_HWND_PS}\n[WinCapH]::Capture([IntPtr]::new(${hwnd}), ${expectedPid ?? 0}, $${minimized})`
+}
+
 export async function captureWindowByHwnd(hwnd: number, expectedPid?: number, allowPlacementChange = true): Promise<CaptureResult | null> {
   windowsActionSignal.getStore()?.throwIfAborted()
   const minimized = allowPlacementChange && isWindowMinimized(hwnd)
-  const script = `${CAPTURE_BY_HWND_PS}\n[WinCapH]::Capture([IntPtr]::new(${hwnd}), ${expectedPid ?? 0}, $${minimized})`
+  const script = buildCaptureByHwndScript(hwnd, expectedPid, minimized)
   // Once we move a minimized window, let the bounded capture restore it.
   const raw = await (minimized
     ? windowsActionSignal.exit(() => runComputerUsePowerShell(script, 8000))
