@@ -1145,6 +1145,7 @@ export class QueryEngine {
     }
 
     const abortReason = this.abortController.signal.reason
+    interrupted ||= abortReason === 'interrupt'
     if (interrupted || abortReason instanceof UacTimeoutError || !isResultSuccessful(result, lastStopReason)) {
       yield {
         type: 'result',

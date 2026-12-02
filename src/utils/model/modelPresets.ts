@@ -70,12 +70,20 @@ const examples: Record<ReasoningPresetId, string> = {
   glm: 'glm-5.3', kimi: 'kimi-k3', qwen: 'qwen4-max', xai: 'grok-4.6', generic: ''
 }
 
-export function policyForPreset(preset: ReasoningPresetId, protocol: ModelProtocol): ReasoningPolicy {
-  return inferReasoningPolicy(protocol, undefined, examples[preset])
+export function policyForPreset(preset: ReasoningPresetId, protocol: ModelProtocol, baseURL?: string): ReasoningPolicy {
+  return inferReasoningPolicy(protocol, baseURL, examples[preset])
+}
+
+function supportsAutomaticResponsesSummary(baseURL?: string): boolean {
+  try {
+    return new URL(baseURL ?? '').origin === 'https://api.openai.com'
+  } catch {
+    return false
+  }
 }
 
 // Built-in controls for current models. Other endpoints can declare an explicit policy.
-export function inferReasoningPolicy(protocol: ModelProtocol, _baseURL: string | undefined, model: string): ReasoningPolicy {
+export function inferReasoningPolicy(protocol: ModelProtocol, baseURL: string | undefined, model: string): ReasoningPolicy {
   const id = normalizeReasoningModelId(model).split('/').at(-1) ?? ''
   const field = effortField(protocol)
   function namedPolicy(preset: ReasoningPresetId, map?: Partial<Record<EffortLevel, EffortLevel>>): ReasoningPolicy {
@@ -96,8 +104,14 @@ export function inferReasoningPolicy(protocol: ModelProtocol, _baseURL: string |
     if (protocol === 'anthropic') return namedPolicy('qwen', { high: 'xhigh', max: 'xhigh' })
   }
   if (/^gpt-5\.[6-9](?:$|-)/.test(id) && protocol !== 'anthropic') {
-    return protocol === 'responses' ? policy('openai', { mode: 'value', field: 'reasoning.summary', value: 'auto' }, named(field, LEVELS),
-      { openaiFields: ['reasoning_summary_text', 'reasoning_text'], display: 'summary' }) : namedPolicy('openai')
+    if (protocol === 'openai') return namedPolicy('openai')
+    const thinking: ThinkingPolicy = supportsAutomaticResponsesSummary(baseURL)
+      ? { mode: 'value', field: 'reasoning.summary', value: 'auto' }
+      : noThinking()
+    return policy('openai', thinking, named(field, LEVELS), {
+      openaiFields: ['reasoning_summary_text', 'reasoning_text'],
+      display: 'summary'
+    })
   }
   if (/^claude-(?:opus|sonnet|fable|mythos)-5(?:$|-)/.test(id) && protocol === 'anthropic') return namedPolicy('anthropic')
   return genericPolicy(protocol)

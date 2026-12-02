@@ -382,7 +382,7 @@ import { isBackgroundTask } from '../tasks/types.js'
 import { stopTask } from '../tasks/stopTask.js'
 import { isWorkflowStepChild } from '../tools/WorkflowTool/stepChildEnv.js'
 import { pendingShellKills } from '../tasks/LocalShellTask/killShellTasks.js'
-import { drainSdkEvents } from '../utils/sdkEventQueue.js'
+import { drainSdkEvents, setSdkEventReadyListener } from '../utils/sdkEventQueue.js'
 import { UacTimeoutError } from '../utils/computerUse/win32/uacWait.js'
 import { initializeGrowthBook } from '../services/analytics/growthbook.js'
 import { errorMessage, toError } from '../utils/errors.js'
@@ -1073,6 +1073,33 @@ function runHeadlessStreaming(
   const replacementJobs = new Map<string, { target: string; committed: boolean; resolve: () => void; reject: (error: unknown) => void }>()
   // Same queue sendRequest() enqueues to — one FIFO for everything.
   const output = structuredIO.outbound
+  let wakeBackgroundWait: (() => void) | undefined
+  function waitForBackgroundEvent(): Promise<void> {
+    return new Promise(resolve => {
+      const fallback = setTimeout(finish, 1000)
+      function finish() {
+        wakeBackgroundWait = undefined
+        clearTimeout(fallback)
+        resolve()
+      }
+      wakeBackgroundWait = finish
+    })
+  }
+  let sdkDrainScheduled = false
+  let outputClosed = false
+  const flushSdkEvents = () => {
+    if (outputClosed) return
+    for (const event of drainSdkEvents()) output.enqueue(event)
+  }
+  setSdkEventReadyListener(() => {
+    wakeBackgroundWait?.()
+    if (sdkDrainScheduled) return
+    sdkDrainScheduled = true
+    queueMicrotask(() => {
+      sdkDrainScheduled = false
+      flushSdkEvents()
+    })
+  })
   // Observe the actual protocol FIFO, including permission requests emitted by
   // StructuredIO while ask() is suspended and SDK events drained after retries.
   const enqueueOutput = output.enqueue.bind(output)
@@ -1944,10 +1971,24 @@ function runHeadlessStreaming(
         }
       : undefined
 
-  // Abort the current operation when a 'now' priority message arrives.
-  subscribeToCommandQueue(() => {
-    if (abortController && getCommandsByMaxPriority('now').length > 0) {
+  // Abort the current operation when a new 'now' priority message arrives.
+  const isMainThread = (cmd: QueuedCommand) => cmd.agentId === undefined
+  let seenNowCommands = new Set<QueuedCommand>()
+  const unsubscribeCommandQueue = subscribeToCommandQueue(() => {
+    wakeBackgroundWait?.()
+    const nowCommands = new Set(getCommandsByMaxPriority('now').filter(isMainThread))
+    let hasNewNow = false
+    for (const cmd of nowCommands) {
+      if (!seenNowCommands.has(cmd)) hasNewNow = true
+    }
+    seenNowCommands = nowCommands
+    if (running && abortController && hasNewNow) {
       abortController.abort('interrupt')
+    }
+    if (!running && !inputClosed && !userInterrupted && peek(isMainThread)?.mode === 'task-notification') {
+      queueMicrotask(() => {
+        if (!running && !inputClosed && !userInterrupted && peek(isMainThread)?.mode === 'task-notification') void run()
+      })
     }
   })
 
@@ -2012,7 +2053,6 @@ function runHeadlessStreaming(
     // notifications are drained by the subagent's mid-turn gate in query.ts.
     // Defined outside the try block so it's accessible in the post-finally
     // queue re-checks at the bottom of run().
-    const isMainThread = (cmd: QueuedCommand) => cmd.agentId === undefined
 
     try {
       let command: QueuedCommand | undefined
@@ -2027,7 +2067,13 @@ function runHeadlessStreaming(
           const replacementJob = command.uuid ? replacementJobs.get(command.uuid) : undefined
           if (!replacementJob && command.mode === 'prompt' && !command.isMeta) userMessageEdit.receive(command.uuid)
           else if (!replacementJob) userMessageEdit.markActivity()
-          if (command.mode === 'prompt' && !command.isMeta) userInterrupted = false
+          if (command.mode === 'prompt' && !command.isMeta) {
+            userInterrupted = false
+            if (heldBackResult) {
+              output.enqueue(heldBackResult)
+              heldBackResult = null
+            }
+          }
           if (
             command.mode !== 'prompt' &&
             command.mode !== 'orphaned-permission' &&
@@ -2043,8 +2089,8 @@ function runHeadlessStreaming(
           // Prompt commands greedily collect followers with matching workload.
           const batch: QueuedCommand[] = [command]
           if (command.mode === 'prompt') {
-            // A queued steering prompt may turn into its own round if the
-            // previous reply ended without another tool boundary.
+            // Desktop prompts always run as their own standalone turns rather
+            // than coalescing into a single batch or steering mid-turn.
             while (!replacementJob && !command.desktopSupplement) {
               const next = peek(isMainThread)
               if (!next || next.desktopSupplement || replacementJobs.has(next.uuid ?? '') || !canBatchWith(command, next)) break
@@ -2170,7 +2216,7 @@ function runHeadlessStreaming(
             // default to 'completed' and falsely close the task for SDK
             // consumers. Terminal bookends are now emitted directly via
             // emitTaskTerminatedSdk, so skipping statusless events is safe.
-            if (statusMatch) {
+            if (statusMatch && !command.sdkTaskNotificationEmitted) {
               output.enqueue({
                 type: 'system',
                 subtype: 'task_notification',
@@ -2351,6 +2397,8 @@ function runHeadlessStreaming(
                 const currentState = getAppState()
                 if (
                   !isWorkflowStepChild() &&
+                  peek(isMainThread)?.priority !== 'now' &&
+                  !peek(isMainThread)?.desktopSupplement &&
                   !(abortController?.signal.reason instanceof UacTimeoutError) &&
                   getRunningTasks(currentState).some(
                     t =>
@@ -2497,6 +2545,7 @@ function runHeadlessStreaming(
           }
 
           // Log headless profiler metrics for this turn and start next turn
+          abortController = undefined
           logHeadlessProfilerTurn()
           logQueryProfileReport()
           headlessProfilerStartTurn()
@@ -2549,8 +2598,9 @@ function runHeadlessStreaming(
             waitingForAgents = true
             if (!hasMainThreadQueued) {
               runPhase = 'waiting_for_agents'
-              // No commands ready yet, wait for tasks to complete
-              await sleep(100)
+              // Commands and task bookends wake this loop. A slower fallback
+              // also covers task types whose completion has no SDK bookend.
+              await waitForBackgroundEvent()
             }
             // Loop back to drain any newly queued commands
           } else if (sweepTargets.length > 0) {
@@ -2885,6 +2935,10 @@ function runHeadlessStreaming(
         suggestionState.abortController?.abort()
         suggestionState.abortController = null
         await finalizePendingAsyncHooks()
+        unsubscribeCommandQueue()
+        setSdkEventReadyListener(undefined)
+        flushSdkEvents()
+        outputClosed = true
         unsubscribeSkillChanges()
         unsubscribeAuthStatus?.()
         statusListeners.delete(rateLimitListener)
@@ -4460,6 +4514,10 @@ function runHeadlessStreaming(
       suggestionState.abortController?.abort()
       suggestionState.abortController = null
       await finalizePendingAsyncHooks()
+      unsubscribeCommandQueue()
+      setSdkEventReadyListener(undefined)
+      flushSdkEvents()
+      outputClosed = true
       unsubscribeSkillChanges()
       unsubscribeAuthStatus?.()
       statusListeners.delete(rateLimitListener)

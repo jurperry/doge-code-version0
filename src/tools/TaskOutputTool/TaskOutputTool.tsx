@@ -21,7 +21,6 @@ import { sleep } from '../../utils/sleep.js';
 import { jsonParse } from '../../utils/slowOperations.js';
 import { countCharInString } from '../../utils/stringUtils.js';
 import { getTaskOutput } from '../../utils/task/diskOutput.js';
-import { updateTaskState } from '../../utils/task/framework.js';
 import { formatTaskOutput } from '../../utils/task/outputFormatting.js';
 import type { ThemeName } from '../../utils/theme.js';
 import { AgentPromptDisplay, AgentResponseDisplay } from '../AgentTool/UI.js';
@@ -114,7 +113,11 @@ async function getTaskOutputData(task: TaskState): Promise<TaskOutput> {
   return baseOutput;
 }
 
-// Wait for task to complete
+function taskFinished(task: TaskState): boolean {
+  return task.status !== 'running' && task.status !== 'pending' && !task.terminationPending;
+}
+
+// Wait for task to complete, including OS-level teardown.
 async function waitForTaskCompletion(taskId: string, getAppState: () => {
   tasks?: Record<string, TaskState>;
 }, timeoutMs: number, abortController?: AbortController): Promise<TaskState | null> {
@@ -129,12 +132,12 @@ async function waitForTaskCompletion(taskId: string, getAppState: () => {
     if (!task) {
       return null;
     }
-    if (task.status !== 'running' && task.status !== 'pending') {
+    if (taskFinished(task)) {
       return task;
     }
 
     // Wait before polling again
-    await sleep(100);
+    await sleep(Math.min(100, Math.max(0, timeoutMs - (Date.now() - startTime))), abortController?.signal, { abortError: () => new AbortError() });
   }
 
   // Timeout - return current state
@@ -218,12 +221,7 @@ export const TaskOutputTool: Tool<InputSchema, TaskOutputToolOutput> = buildTool
     }
     if (!block) {
       // Non-blocking: return current state
-      if (task.status !== 'running' && task.status !== 'pending') {
-        // Mark as notified
-        updateTaskState(task_id, toolUseContext.setAppState, t => ({
-          ...t,
-          notified: true
-        }));
+      if (taskFinished(task)) {
         return {
           data: {
             retrieval_status: 'success' as const,
@@ -259,7 +257,7 @@ export const TaskOutputTool: Tool<InputSchema, TaskOutputToolOutput> = buildTool
         }
       };
     }
-    if (completedTask.status === 'running' || completedTask.status === 'pending') {
+    if (!taskFinished(completedTask)) {
       return {
         data: {
           retrieval_status: 'timeout' as const,
@@ -268,11 +266,6 @@ export const TaskOutputTool: Tool<InputSchema, TaskOutputToolOutput> = buildTool
       };
     }
 
-    // Mark as notified
-    updateTaskState(task_id, toolUseContext.setAppState, t => ({
-      ...t,
-      notified: true
-    }));
     return {
       data: {
         retrieval_status: 'success' as const,

@@ -429,6 +429,16 @@ function inferCatalogReasoningPolicy(
 }
 
 export function wasLegacyDefault(protocol: ModelProtocol, baseURL: string | undefined, model: string, stored: ReasoningPolicy): boolean {
+  const id = normalizeReasoningModelId(model).split('/').at(-1) ?? ''
+  if (protocol === 'responses' && /^gpt-5\.[6-9](?:$|-)/.test(id)) {
+    // App 0.2.294 and CLI 2.1.362 inferred this preset for every endpoint.
+    const previous = policy('openai', { mode: 'value', field: 'reasoning.summary', value: 'auto' },
+      named('reasoning.effort', LEVELS), {
+        openaiFields: ['reasoning_summary_text', 'reasoning_text'],
+        display: 'summary'
+      })
+    if (isDeepStrictEqual(stored, previous)) return true
+  }
   return [inferReasoningPolicy, inferCatalogReasoningPolicy].some(infer =>
     isDeepStrictEqual(stored, JSON.parse(JSON.stringify(infer(protocol, baseURL, model)))))
 }

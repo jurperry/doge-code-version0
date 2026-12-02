@@ -14,19 +14,20 @@ import {
   type TaskType,
 } from '../../Task.js'
 import type { TaskState } from '../../tasks/types.js'
+import { isLocalShellTask } from '../../tasks/LocalShellTask/guards.js'
 import { isInProcessTeammateTask } from '../../tasks/InProcessTeammateTask/types.js'
 import { enqueuePendingNotification } from '../messageQueueManager.js'
 import { enqueueSdkEvent } from '../sdkEventQueue.js'
-import { getTaskOutputDelta, getTaskOutputPath } from './diskOutput.js'
-
-// Standard polling interval for all tasks
-export const POLL_INTERVAL_MS = 1000
+import { getTaskOutputPath } from './diskOutput.js'
 
 // Duration to display killed tasks before eviction
 export const STOPPED_DISPLAY_MS = 3_000
 
 // Grace period for terminal local_agent tasks in the coordinator panel
 export const PANEL_GRACE_MS = 30_000
+
+// Keep final status addressable after the model receives a completion notice.
+const SHELL_RESULT_GRACE_MS = 15 * 60_000
 
 // Attachment type for task status updates
 export type TaskAttachment = {
@@ -130,14 +131,12 @@ export function registerTask(task: TaskState, setAppState: SetAppState): void {
 }
 
 /**
- * Panel grace check shared by the eviction paths. Only the task types that
- * carry an evictAfter field participate: local agents ('retain' narrows to
- * LocalAgentTaskState) and in-process teammates. Other task types never set
- * it and keep their evict-immediately semantics. evictAfter is optional, so
- * `?? Infinity` also covers "not yet assigned" (a retained row, or a
- * terminal teammate the panel tick hasn't stamped with a deadline yet).
+ * Preserve shell results for TaskOutput and honor the existing agent panel grace.
  */
-function panelGraceBlocksEviction(task: TaskState): boolean {
+function resultRetentionBlocksEviction(task: TaskState): boolean {
+  if (isLocalShellTask(task) && task.isBackgrounded && task.endTime !== undefined) {
+    return task.endTime + SHELL_RESULT_GRACE_MS > Date.now()
+  }
   if (!('retain' in task) && !isInProcessTeammateTask(task)) return false
   const evictAfter = (task as { evictAfter?: number }).evictAfter
   return (evictAfter ?? Infinity) > Date.now()
@@ -147,7 +146,7 @@ function panelGraceBlocksEviction(task: TaskState): boolean {
  * Eagerly evict a terminal task from AppState.
  * The task must be in a terminal state (completed/failed/killed) with notified=true.
  * This allows memory to be freed without waiting for the next query loop iteration.
- * The lazy GC in generateTaskAttachments() remains as a safety net.
+ * Query boundaries also evict any expired results.
  */
 export function evictTerminalTask(
   taskId: string,
@@ -160,7 +159,7 @@ export function evictTerminalTask(
     if (!isTerminalTaskStatus(task.status)) return prev
     if (!task.notified) return prev
     // Panel grace period — blocks eviction until deadline passes.
-    if (panelGraceBlocksEviction(task)) {
+    if (resultRetentionBlocksEviction(task)) {
       return prev
     }
     const { [taskId]: _, ...remainingTasks } = prev.tasks
@@ -176,122 +175,18 @@ export function getRunningTasks(state: AppState): TaskState[] {
   return Object.values(tasks).filter(task => task.status === 'running')
 }
 
-/**
- * Generate attachments for tasks with new output or status changes.
- * Called by the framework to create push notifications.
- */
-export async function generateTaskAttachments(state: AppState): Promise<{
-  attachments: TaskAttachment[]
-  // Only the offset patch — NOT the full task. The task may transition to
-  // completed during getTaskOutputDelta's async disk read, and spreading the
-  // full stale snapshot would clobber that transition (zombifying the task).
-  updatedTaskOffsets: Record<string, number>
-  evictedTaskIds: string[]
-}> {
-  const attachments: TaskAttachment[] = []
-  const updatedTaskOffsets: Record<string, number> = {}
-  const evictedTaskIds: string[] = []
-  const tasks = state.tasks ?? {}
-
-  for (const taskState of Object.values(tasks)) {
-    if (taskState.terminationPending) continue
-    if (taskState.notified) {
-      switch (taskState.status) {
-        case 'completed':
-        case 'failed':
-        case 'killed':
-          // Evict terminal tasks — they've been consumed and can be GC'd
-          evictedTaskIds.push(taskState.id)
-          continue
-        case 'pending':
-          // Keep in map — hasn't run yet, but parent already knows about it
-          continue
-        case 'running':
-          // Fall through to running logic below
-          break
-      }
-    }
-
-    if (taskState.status === 'running') {
-      const delta = await getTaskOutputDelta(
-        taskState.id,
-        taskState.outputOffset,
-      )
-      if (delta.content) {
-        updatedTaskOffsets[taskState.id] = delta.newOffset
-      }
-    }
-
-    // Completed tasks are NOT notified here — each task type handles its own
-    // completion notification via enqueuePendingNotification(). Generating
-    // attachments here would race with those per-type callbacks, causing
-    // dual delivery (one inline attachment + one separate API turn).
-  }
-
-  return { attachments, updatedTaskOffsets, evictedTaskIds }
-}
-
-/**
- * Apply the outputOffset patches and evictions from generateTaskAttachments.
- * Merges patches against FRESH prev.tasks (not the stale pre-await snapshot),
- * so concurrent status transitions aren't clobbered.
- */
-export function applyTaskOffsetsAndEvictions(
-  setAppState: SetAppState,
-  updatedTaskOffsets: Record<string, number>,
-  evictedTaskIds: string[],
-): void {
-  const offsetIds = Object.keys(updatedTaskOffsets)
-  if (offsetIds.length === 0 && evictedTaskIds.length === 0) {
-    return
-  }
+/** Release completed task metadata when its result is no longer retained. */
+export function evictNotifiedTasks(setAppState: SetAppState): void {
   setAppState(prev => {
-    let changed = false
-    const newTasks = { ...prev.tasks }
-    for (const id of offsetIds) {
-      const fresh = newTasks[id]
-      // Re-check status on fresh state — task may have completed during the
-      // await. If it's no longer running, the offset update is moot.
-      if (fresh?.status === 'running') {
-        newTasks[id] = { ...fresh, outputOffset: updatedTaskOffsets[id]! }
-        changed = true
-      }
+    if (!prev.tasks) return prev
+    let tasks = prev.tasks
+    for (const task of Object.values(prev.tasks)) {
+      if (!task.notified || task.terminationPending || !isTerminalTaskStatus(task.status) || resultRetentionBlocksEviction(task)) continue
+      if (tasks === prev.tasks) tasks = { ...tasks }
+      delete tasks[task.id]
     }
-    for (const id of evictedTaskIds) {
-      const fresh = newTasks[id]
-      // Re-check terminal+notified on fresh state (TOCTOU: resume may have
-      // replaced the task during the generateTaskAttachments await)
-      if (!fresh || fresh.terminationPending || !isTerminalTaskStatus(fresh.status) || !fresh.notified) {
-        continue
-      }
-      if (panelGraceBlocksEviction(fresh)) {
-        continue
-      }
-      delete newTasks[id]
-      changed = true
-    }
-    return changed ? { ...prev, tasks: newTasks } : prev
+    return tasks === prev.tasks ? prev : { ...prev, tasks }
   })
-}
-
-/**
- * Poll all running tasks and check for updates.
- * This is the main polling loop called by the framework.
- */
-export async function pollTasks(
-  getAppState: () => AppState,
-  setAppState: SetAppState,
-): Promise<void> {
-  const state = getAppState()
-  const { attachments, updatedTaskOffsets, evictedTaskIds } =
-    await generateTaskAttachments(state)
-
-  applyTaskOffsetsAndEvictions(setAppState, updatedTaskOffsets, evictedTaskIds)
-
-  // Send notifications for completed tasks
-  for (const attachment of attachments) {
-    enqueueTaskNotification(attachment)
-  }
 }
 
 /**

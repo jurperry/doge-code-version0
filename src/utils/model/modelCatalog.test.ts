@@ -201,6 +201,29 @@ test('legacy migration gives the active duplicate profile context window priorit
   expect(migrated.connections[0]?.models[0]?.contextWindow).toBe(1_000_000)
 })
 
+test('custom Responses refreshes previous automatic summaries and preserves manual choices', () => {
+  const previous = inferCatalogReasoningPolicy('responses', 'https://api.openai.com/v1', 'gpt-5.6-sol')
+  expect(previous.thinking).toEqual({ mode: 'value', field: 'reasoning.summary', value: 'auto' })
+  writeFileSync(join(dir, 'model-catalog.json'), JSON.stringify({
+    modelCatalog: {
+      version: 2,
+      connections: [{
+        id: 'responses', name: 'Responses', protocol: 'responses', baseURL: 'https://gateway.example/v1',
+        models: [undefined, 'auto', 'manual'].map((reasoningSource, index) => ({
+          id: 'gpt-' + index, upstreamModel: 'gpt-5.6-test-' + index, displayName: 'GPT ' + index,
+          reasoningSource, reasoning: previous,
+        })),
+      }],
+    },
+  }))
+  const models = readModelCatalog().connections[0]!.models
+  expect(models.map(model => model.reasoningSource)).toEqual(['auto', 'auto', 'manual'])
+  expect(models.slice(0, 2).map(model => model.reasoning?.thinking)).toEqual([{ mode: 'none' }, { mode: 'none' }])
+  expect(models[0]?.reasoning?.effort).toEqual(previous.effort)
+  expect(models[0]?.reasoning?.response).toEqual(previous.response)
+  expect(models[2]?.reasoning).toEqual(previous)
+})
+
 test('changing connection protocol rewires/rematerializes model policies', () => {
   const catalog: ModelCatalog = {
     version: 2,

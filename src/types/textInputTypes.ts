@@ -301,8 +301,10 @@ export type QueuedCommand = {
   mode: PromptInputMode
   /** Defaults to the priority implied by `mode` when enqueued. */
   priority?: QueuePriority
-  /** Keep a desktop supplement distinct if it runs as a standalone turn. */
+  /** Always run a desktop-queued prompt as its own standalone turn (never inline mid-turn or batch-merged). */
   desktopSupplement?: boolean
+  /** The task producer already published the SDK terminal event. */
+  sdkTaskNotificationEmitted?: boolean
   uuid?: UUID
   orphanedPermission?: OrphanedPermission
   /** Raw pasted contents including images. Images are resized at execution time. */

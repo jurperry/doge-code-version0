@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'bun:test'
 import { killTask } from './LocalShellTask/killShellTasks.js'
-import { applyTaskOffsetsAndEvictions, evictTerminalTask, generateTaskAttachments } from '../utils/task/framework.js'
+import { evictTerminalTask, evictNotifiedTasks } from '../utils/task/framework.js'
 mock.module('../tasks.js', () => ({ getTaskByType: () => ({ kill: killTask }) }))
 const { stopTask } = await import('./stopTask.js')
 
@@ -37,12 +37,9 @@ test('all GC paths retain an in-flight Stop so concurrent callers can observe OS
   const context = { getAppState: () => state, setAppState: (update: any) => { state = update(state) } }
   const modelStop = stopTask('b', context).then(() => undefined, error => error)
   try {
-    const generated = await generateTaskAttachments(state)
-    expect(generated.evictedTaskIds).toEqual([])
-    evictTerminalTask('b', context.setAppState)
+    evictNotifiedTasks(context.setAppState)
     expect(state.tasks.b).toBeDefined()
-    // A stale sweep may already contain the ID; the fresh-state guard must protect it too.
-    applyTaskOffsetsAndEvictions(context.setAppState, {}, ['b'])
+    evictTerminalTask('b', context.setAppState)
     expect(state.tasks.b).toBeDefined()
     let finished = false
     const sdkStop = stopTask('b', context).then(() => { finished = true }, error => { finished = true; return error })
@@ -63,4 +60,16 @@ test('all GC paths retain an in-flight Stop so concurrent callers can observe OS
     fail(new Error('test cleanup'))
     await modelStop
   }
+})
+
+
+test('completed background shell status remains addressable until its retention expires', () => {
+  let state: any = { tasks: { b: { id: 'b', type: 'local_bash', status: 'completed', isBackgrounded: true, notified: true, endTime: Date.now() } } }
+  const update = (fn: any) => { state = fn(state) }
+  evictNotifiedTasks(update)
+  evictTerminalTask('b', update)
+  expect(state.tasks.b).toBeDefined()
+  state.tasks.b.endTime -= 16 * 60_000
+  evictNotifiedTasks(update)
+  expect(state.tasks.b).toBeUndefined()
 })

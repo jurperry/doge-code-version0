@@ -155,12 +155,18 @@
 2. 解决方法：移除 `ConsoleOAuthFlow`、`OAuthFlowStep`、`src/services/oauth/index.ts` 及第一方登录/订阅者路由；收敛 `modelPresets` 与 `effortMatrix` 至 2026-07 后模型并提供 `legacyReasoningDefaults` 迁移判定；在 `claude.ts` 与 `sshAuthProxy.ts` 接入 `isTextOnlyModel` 本地拦截并容错非 JSON 请求体。
 3. 代码位置：`src/utils/model/{inputModality,modelPresets,legacyReasoningDefaults,modelCatalog,effortCapabilities,effortGateway,effortMatrix.json,runtimeModelContext,sshReasoningPolicy}.ts`、`src/services/api/{claude,client}.ts`、`src/ssh/sshAuthProxy.ts`、`src/utils/auth.ts`、`src/cli/handlers/auth.ts`。
 
+### 后台命令终态与桌面独立分轮（2.1.363）
+1. 遇到问题：后台 shell 的终态记录在后续工具访问前可能已回收，查询中消费的完成通知也可能绕开 SDK 事件解析；桌面进行中普通发送的消息会在工具边界被注入当前回合，不能独立成轮；自定义 Responses 端点被默认附带 `reasoning.summary: "auto"`。
+2. 解决方法：后台 shell 保留近期终态以供 TaskOutput 读取，SDK 独立发布终态，模型从命令队列接收首次输出与完成通知；`query.ts` 跳过所有 `desktopSupplement` 消息、`print.ts` 在其待发时不扣留上轮 `result`，使桌面排队发送（`next`）与立即发送（`now`）一律在同一会话上下文中开启独立新回合（前者等当前回合完成，后者立即中止当前查询插队）；GPT Responses 自动策略仅向官方 `https://api.openai.com` 请求摘要，旧自动配置随目录加载更新。
+3. 代码位置：`src/tasks/LocalShellTask/`、`src/utils/task/framework.ts`、`src/utils/sdkEventQueue.ts`、`src/tools/TaskOutputTool/`、`src/cli/print.ts`、`src/query.ts`、`src/QueryEngine.ts`、`src/types/textInputTypes.ts`、`src/utils/model/{modelPresets,legacyReasoningDefaults}.ts`。
+
 ## §2 版本里程碑索引
 
 ### 2.1 2.1.34x 近期
 
 | 版本 | 里程碑 |
 |---|---|
+| 2.1.363 | 12-02 后台命令终态推送与读取、桌面进行中发送（排队/立即发送）统一独立成轮、Responses 摘要按端点推断。 |
 | 2.1.362 | 12-01 模型输入模态本地拦截（含 SSH 代理）、思考预设收敛至 2026-07 后模型、移除第一方 Claude AI OAuth 登录与订阅者分支。 |
 | 2.1.361 | 11-27 SSH 文件通道的项目管理：项目目录标记、git 顶层目录、归档与删除；安装源码分发收进仓库（`doge-code-install/`）并在分支结束时同步。 |
 | 2.1.360 | 11-27 SSH 对话中继与文件通道，模型连接、权限和思考策略同步。 |

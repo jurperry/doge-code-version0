@@ -133,11 +133,7 @@ import {
   matchingRuleForInput,
   pathInAllowedWorkingPath,
 } from './permissions/filesystem.js'
-import {
-  generateTaskAttachments,
-  applyTaskOffsetsAndEvictions,
-} from './task/framework.js'
-import { getTaskOutputPath } from './task/diskOutput.js'
+import { evictNotifiedTasks } from './task/framework.js'
 import { drainPendingMessages } from '../tasks/LocalAgentTask/LocalAgentTask.js'
 import type { TaskType, TaskStatus } from '../Task.js'
 import {
@@ -942,6 +938,8 @@ export async function getAttachments(
       : []),
   ]
 
+  if (isMainThread) evictNotifiedTasks(toolUseContext.setAppStateForTasks ?? toolUseContext.setAppState)
+
   // Attachments which are semantically only for the main conversation or don't have concurrency-safe implementations
   const mainThreadAttachments = isMainThread
     ? [
@@ -959,9 +957,6 @@ export async function getAttachments(
         ),
         maybe('lsp_diagnostics', async () =>
           getLSPDiagnosticAttachments(toolUseContext),
-        ),
-        maybe('unified_tasks', async () =>
-          getUnifiedTaskAttachments(toolUseContext),
         ),
         maybe('async_hook_responses', async () =>
           getAsyncHookResponseAttachments(),
@@ -3432,36 +3427,6 @@ async function getTaskReminderAttachments(
   }
 
   return []
-}
-
-/**
- * Get attachments for all unified tasks using the Task framework.
- * Replaces the old getBackgroundShellAttachments, getBackgroundRemoteSessionAttachments,
- * and getAsyncAgentAttachments functions.
- */
-async function getUnifiedTaskAttachments(
-  toolUseContext: ToolUseContext,
-): Promise<Attachment[]> {
-  const appState = toolUseContext.getAppState()
-  const { attachments, updatedTaskOffsets, evictedTaskIds } =
-    await generateTaskAttachments(appState)
-
-  applyTaskOffsetsAndEvictions(
-    toolUseContext.setAppState,
-    updatedTaskOffsets,
-    evictedTaskIds,
-  )
-
-  // Convert TaskAttachment to Attachment format
-  return attachments.map(taskAttachment => ({
-    type: 'task_status' as const,
-    taskId: taskAttachment.taskId,
-    taskType: taskAttachment.taskType,
-    status: taskAttachment.status,
-    description: taskAttachment.description,
-    deltaSummary: taskAttachment.deltaSummary,
-    outputFilePath: getTaskOutputPath(taskAttachment.taskId),
-  }))
 }
 
 async function getAsyncHookResponseAttachments(): Promise<Attachment[]> {

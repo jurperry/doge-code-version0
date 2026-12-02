@@ -92,6 +92,11 @@ export type SdkEvent =
 
 const MAX_QUEUE_SIZE = 1000
 const queue: SdkEvent[] = []
+let sdkEventReady: (() => void) | undefined
+
+export function setSdkEventReadyListener(listener: (() => void) | undefined): void {
+  sdkEventReady = listener
+}
 
 // Optional out-of-band tap for task_* events. The IM remote-control
 // client registers one so agent start/completion reaches the bridge in
@@ -113,6 +118,7 @@ export function enqueueSdkEvent(event: SdkEvent): void {
     queue.shift()
   }
   queue.push(event)
+  sdkEventReady?.()
 }
 
 export function drainSdkEvents(): Array<
