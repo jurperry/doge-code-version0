@@ -207,7 +207,7 @@ export function completeMainSessionTask(
   } else {
     // Foregrounded: no XML notification (TUI user is watching), but SDK
     // consumers still need to see the task_started bookend close.
-    // Set notified so evictTerminalTask/generateTaskAttachments eviction
+    // Set notified so task metadata eviction
     // guards pass; the backgrounded path sets this inside
     // enqueueMainSessionNotification's check-and-set.
     updateTaskState(taskId, setAppState, task => ({ ...task, notified: true }))

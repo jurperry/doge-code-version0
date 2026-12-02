@@ -128,7 +128,7 @@ export async function killShellTasksForAgent(
   // bookend before discarding messages addressed to the departed owner.
   const current = getAppState().tasks ?? {}
   for (const command of dequeueAllMatching(cmd => cmd.agentId === agentId)) {
-    if (command.mode !== 'task-notification' || typeof command.value !== 'string') continue
+    if (command.mode !== 'task-notification' || command.sdkTaskNotificationEmitted || typeof command.value !== 'string') continue
     const id = command.value.match(/<task-id>([^<]+)<\/task-id>/)?.[1]
     const task = id ? current[id] : undefined
     const tag = (name: string) => (command.value as string).match(new RegExp(`<${name}>([\\s\\S]*?)<\\/${name}>`))?.[1]

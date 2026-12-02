@@ -9,6 +9,7 @@ import type { AgentId } from '../../types/ids.js';
 import { registerCleanup } from '../../utils/cleanupRegistry.js';
 import { tailFile } from '../../utils/fsOperations.js';
 import { logError } from '../../utils/log.js';
+import { emitTaskTerminatedSdk } from '../../utils/sdkEventQueue.js';
 import { enqueuePendingNotification } from '../../utils/messageQueueManager.js';
 import type { ShellCommand } from '../../utils/ShellCommand.js';
 import { evictTaskOutput, getTaskOutputPath } from '../../utils/task/diskOutput.js';
@@ -41,19 +42,42 @@ export function looksLikePrompt(tail: string): boolean {
   return PROMPT_PATTERNS.some(p => p.test(lastLine));
 }
 
-// Output-side analog of peekForStdinData (utils/process.ts): fire a one-shot
-// notification if output stops growing and the tail looks like a prompt.
+// Surface the first output and any later interactive stall once per task.
 function startStallWatchdog(taskId: string, description: string, kind: BashTaskKind | undefined, setAppState: SetAppState, toolUseId?: string): () => void {
   if (kind === 'monitor') return () => {};
   const outputPath = getTaskOutputPath(taskId);
   let lastSize = 0;
   let lastGrowth = Date.now();
   let cancelled = false;
+  const toolUseIdLine = toolUseId ? `\n<${TOOL_USE_ID_TAG}>${toolUseId}</${TOOL_USE_ID_TAG}>` : '';
+  const notify = (summary: string, detail: string): void => {
+    let current: LocalShellTaskState | undefined;
+    updateTaskState(taskId, setAppState, task => {
+      if (isLocalShellTask(task) && task.status === 'running') current = task;
+      return task;
+    });
+    if (!current) return;
+    enqueuePendingNotification({
+      value: `<${TASK_NOTIFICATION_TAG}>
+<${TASK_ID_TAG}>${taskId}</${TASK_ID_TAG}>${toolUseIdLine}
+<${OUTPUT_FILE_TAG}>${outputPath}</${OUTPUT_FILE_TAG}>
+<${SUMMARY_TAG}>${escapeXml(summary)}</${SUMMARY_TAG}>
+</${TASK_NOTIFICATION_TAG}>
+${detail}`,
+      mode: 'task-notification',
+      priority: 'next',
+      agentId: current.agentId
+    });
+  };
   const timer = setInterval(() => {
     void stat(outputPath).then(s => {
+      if (cancelled) return;
       if (s.size > lastSize) {
+        const firstOutput = lastSize === 0;
         lastSize = s.size;
         lastGrowth = Date.now();
+        if (firstOutput) notify(`${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" has output and is still running`,
+          'Use TaskOutput with block=false to inspect the current output. If this command is no longer needed, stop it with TaskStop.');
         return;
       }
       if (Date.now() - lastGrowth < STALL_THRESHOLD_MS) return;
@@ -71,36 +95,9 @@ function startStallWatchdog(taskId: string, description: string, kind: BashTaskK
         // overlapping tick's callback sees cancelled=true and bails.
         cancelled = true;
         clearInterval(timer);
-        const toolUseIdLine = toolUseId ? `\n<${TOOL_USE_ID_TAG}>${toolUseId}</${TOOL_USE_ID_TAG}>` : '';
-        const summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" appears to be waiting for interactive input`;
-        // No <status> tag — print.ts treats <status> as a terminal
-        // signal and an unknown value falls through to 'completed',
-        // falsely closing the task for SDK consumers. Statusless
-        // notifications are skipped by the SDK emitter (progress ping).
-        const message = `<${TASK_NOTIFICATION_TAG}>
-<${TASK_ID_TAG}>${taskId}</${TASK_ID_TAG}>${toolUseIdLine}
-<${OUTPUT_FILE_TAG}>${outputPath}</${OUTPUT_FILE_TAG}>
-<${SUMMARY_TAG}>${escapeXml(summary)}</${SUMMARY_TAG}>
-</${TASK_NOTIFICATION_TAG}>
-Last output:
-${content.trimEnd()}
-
-The command is likely blocked on an interactive prompt. Kill this task and re-run with piped input (e.g., \`echo y | command\`) or a non-interactive flag if one exists.`;
-        let agentId: AgentId | undefined;
-        let running = false;
-        updateTaskState(taskId, setAppState, task => {
-          if (isLocalShellTask(task) && task.status === 'running') {
-            agentId = task.agentId;
-            running = true;
-          }
-          return task;
-        });
-        if (running) enqueuePendingNotification({
-          value: message,
-          mode: 'task-notification',
-          priority: 'next',
-          agentId
-        });
+        notify(`${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" appears to be waiting for interactive input`,
+          'Last output:\n' + content.trimEnd() +
+          '\n\nThe command appears blocked on an interactive prompt. Stop it and re-run with piped input or a non-interactive flag if one exists.');
       }, () => {});
     }, () => {} // File may not exist yet
     );
@@ -127,14 +124,9 @@ function enqueueShellNotification(taskId: string, description: string, status: '
       notified: true
     };
   });
-  if (!shouldEnqueue) {
-    return;
-  }
-
-  // Abort any active speculation — background task state changed, so speculated
-  // results may reference stale task output. The prompt suggestion text is
-  // preserved; only the pre-computed response is discarded.
-  abortSpeculation(setAppState);
+  // The stop path owns its SDK event after OS teardown. Normal exits still
+  // need a terminal event when the foreground result suppressed the XML.
+  if (status === 'killed') return;
   let summary: string;
   if (feature('MONITOR_TOOL') && kind === 'monitor') {
     // Monitor is streaming-only (post-#22764) — the script exiting means
@@ -148,9 +140,6 @@ function enqueueShellNotification(taskId: string, description: string, status: '
       case 'failed':
         summary = `Monitor "${description}" script failed${exitCode !== undefined ? ` (exit ${exitCode})` : ''}`;
         break;
-      case 'killed':
-        summary = `Monitor "${description}" stopped`;
-        break;
     }
   } else {
     switch (status) {
@@ -160,12 +149,14 @@ function enqueueShellNotification(taskId: string, description: string, status: '
       case 'failed':
         summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" failed${exitCode !== undefined ? ` with exit code ${exitCode}` : ''}`;
         break;
-      case 'killed':
-        summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" was stopped`;
-        break;
     }
   }
   const outputPath = getTaskOutputPath(taskId);
+  emitTaskTerminatedSdk(taskId, status, { toolUseId, summary, outputFile: outputPath });
+  if (!shouldEnqueue) return;
+
+  // A prediction based on the previous task state is stale.
+  abortSpeculation(setAppState);
   const toolUseIdLine = toolUseId ? `\n<${TOOL_USE_ID_TAG}>${toolUseId}</${TOOL_USE_ID_TAG}>` : '';
   const message = `<${TASK_NOTIFICATION_TAG}>
 <${TASK_ID_TAG}>${taskId}</${TASK_ID_TAG}>${toolUseIdLine}
@@ -177,7 +168,8 @@ function enqueueShellNotification(taskId: string, description: string, status: '
   enqueuePendingNotification({
     value: message,
     mode: 'task-notification',
-    priority: feature('MONITOR_TOOL') ? 'next' : 'later',
+    priority: 'next',
+    sdkTaskNotificationEmitted: true,
     agentId
   });
 }
@@ -251,6 +243,7 @@ export async function spawnShellTask(input: LocalShellSpawnInput & {
         endTime: Date.now()
       };
     });
+    unregisterCleanup();
     enqueueShellNotification(taskId, description, wasKilled ? 'killed' : result.code === 0 ? 'completed' : 'failed', result.code, setAppState, toolUseId, kind, agentId);
     void evictTaskOutput(taskId);
   });
