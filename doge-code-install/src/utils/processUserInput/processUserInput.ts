@@ -215,6 +215,7 @@ export async function processUserInput({
           ),
         ],
         shouldQuery: false,
+        resultText: blockingMessage,
         allowedTools: result.allowedTools,
       }
     }

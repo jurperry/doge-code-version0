@@ -2295,6 +2295,7 @@ function runHeadlessStreaming(
           // const-capture: TS loses `while ((command = dequeue()))` narrowing
           // inside the closure.
           const cmd = command
+          let desktopPromptReplayed = false
           try {
           await runWithWorkload(cmd.workload ?? options.workload, async () => {
             for await (const message of ask({
@@ -2342,6 +2343,7 @@ function runHeadlessStreaming(
               setAppState,
               abortController,
               replayUserMessages: options.replayUserMessages,
+              replayBeforeQuery: cmd.desktopSupplement,
               includePartialMessages: options.includePartialMessages,
               handleElicitation: (serverName, params, elicitSignal) => {
                 userMessageEdit.markActivity()
@@ -2395,7 +2397,9 @@ function runHeadlessStreaming(
                 // closes leftover background tasks, and holding the result would
                 // only delay the step for tasks that can never be consumed.
                 const currentState = getAppState()
+                const unacceptedPrompt = cmd.desktopSupplement && options.replayUserMessages && !desktopPromptReplayed ? cmd.uuid : undefined
                 if (
+                  !unacceptedPrompt &&
                   !isWorkflowStepChild() &&
                   peek(isMainThread)?.priority !== 'now' &&
                   !peek(isMainThread)?.desktopSupplement &&
@@ -2410,9 +2414,11 @@ function runHeadlessStreaming(
                   heldBackResult = message
                 } else {
                   heldBackResult = null
-                  output.enqueue(message)
+                  const result = unacceptedPrompt ? { ...message, unaccepted_prompt_uuid: unacceptedPrompt } : message
+                  output.enqueue(result)
                 }
               } else {
+                if (message.type === 'user' && message.isReplay && message.uuid === cmd.uuid) desktopPromptReplayed = true
                 // Flush SDK events (task_started, task_progress) so background
                 // agent progress is streamed in real-time, not batched until result.
                 for (const event of drainSdkEvents()) {
@@ -4689,6 +4695,7 @@ export function getCanUseToolFn(
  */
 function serializeCommandsForControl(commands: Command[]): Array<{
   name: string
+  aliases?: readonly string[]
   description: string
   argumentHint: string
   type?: Command['type']
@@ -4698,6 +4705,7 @@ function serializeCommandsForControl(commands: Command[]): Array<{
     .filter(cmd => cmd.userInvocable !== false)
     .map(cmd => ({
       name: getCommandName(cmd),
+      ...(cmd.aliases?.length ? { aliases: cmd.aliases } : {}),
       description: formatDescriptionWithSource(cmd),
       argumentHint: cmd.argumentHint || '',
       type: cmd.type,
