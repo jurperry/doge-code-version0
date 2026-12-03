@@ -217,6 +217,7 @@ export class QueryEngine {
       isMeta?: boolean
       pastedContents?: Record<number, PastedContent>
       beforeSubmitMessages?: (messages: Message[]) => Promise<void>
+      replayBeforeQuery?: boolean
     },
   ): AsyncGenerator<SDKMessage, void, unknown> {
     const {
@@ -499,6 +500,20 @@ export class QueryEngine {
         (msg.type === 'system' && msg.subtype === 'compact_boundary'), // Always ack compact boundaries
     )
     const messagesToAck = replayUserMessages ? replayableMessages : []
+    const replaySubmittedUsers = function* (): Generator<SDKUserMessageReplay> {
+      for (const msg of messagesToAck.splice(0)) {
+        if (msg.type !== 'user') continue
+        yield {
+          type: 'user',
+          message: msg.message,
+          session_id: getSessionId(),
+          parent_tool_use_id: null,
+          uuid: msg.uuid,
+          timestamp: msg.timestamp,
+          isReplay: true,
+        } as SDKUserMessageReplay
+      }
+    }
 
     // Update the ToolPermissionContext based on user input processing (as necessary)
     setAppState(prev => ({
@@ -581,6 +596,7 @@ export class QueryEngine {
     headlessProfilerCheckpoint('system_message_yielded')
 
     if (!shouldQuery) {
+      if (options?.replayBeforeQuery) yield* replaySubmittedUsers()
       // Return the results of local slash commands.
       // Use messagesFromUserInput (not replayableMessages) for command output
       // because selectableUserMessagesFilter excludes local-command-stdout tags.
@@ -687,6 +703,10 @@ export class QueryEngine {
       )
     }
 
+    // The desktop composer already shows the new turn. Confirm its transcript
+    // UUID before upstream reasoning or tool output can delay the replay.
+    if (options?.replayBeforeQuery) yield* replaySubmittedUsers()
+
     // Track current message usage (reset on each message_start)
     let currentMessageUsage: NonNullableUsage = EMPTY_USAGE
     let currentMessageUsageRecorded = true
@@ -696,7 +716,6 @@ export class QueryEngine {
       currentMessageUsageRecorded = true
     }
     let turnCount = 1
-    let hasAcknowledgedInitialMessages = false
     // Track structured output from StructuredOutput tool calls
     let structuredOutputFromTool: unknown
     // Track the last stop_reason from assistant messages
@@ -775,22 +794,7 @@ export class QueryEngine {
         }
 
         // Acknowledge initial user messages after first transcript recording
-        if (!hasAcknowledgedInitialMessages && messagesToAck.length > 0) {
-          hasAcknowledgedInitialMessages = true
-          for (const msgToAck of messagesToAck) {
-            if (msgToAck.type === 'user') {
-              yield {
-                type: 'user',
-                message: msgToAck.message,
-                session_id: getSessionId(),
-                parent_tool_use_id: null,
-                uuid: msgToAck.uuid,
-                timestamp: msgToAck.timestamp,
-                isReplay: true,
-              } as SDKUserMessageReplay
-            }
-          }
-        }
+        if (messagesToAck.length) yield* replaySubmittedUsers()
       }
 
       if (message.type === 'user') {
@@ -1285,6 +1289,7 @@ export async function* ask({
   setSDKStatus,
   orphanedPermission,
   beforeSubmitMessages,
+  replayBeforeQuery,
 }: {
   commands: Command[]
   prompt: string | Array<ContentBlockParam>
@@ -1318,6 +1323,7 @@ export async function* ask({
   setSDKStatus?: (status: SDKStatus) => void
   orphanedPermission?: OrphanedPermission
   beforeSubmitMessages?: (messages: Message[]) => Promise<void>
+  replayBeforeQuery?: boolean
 }): AsyncGenerator<SDKMessage, void, unknown> {
   const engine = new QueryEngine({
     cwd,
@@ -1363,6 +1369,7 @@ export async function* ask({
       isMeta,
       pastedContents,
       beforeSubmitMessages,
+      replayBeforeQuery,
     })
   } finally {
     setReadFileCache(engine.getReadFileState())
