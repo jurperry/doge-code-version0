@@ -1,6 +1,6 @@
-import type { EffortLevel, EffortPolicy, ReasoningPolicy, ThinkingPolicy } from './modelCatalog.js'
+import type { EffortLevel, ModelProtocol, ReasoningPolicy, ThinkingPolicy } from './modelCatalog.js'
 
-const LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max']
+import { effortField, effortLevels, isEffortLevel } from './modelPresets.js'
 
 export function isReasoningFieldPath(path: unknown): path is string {
   return typeof path === 'string' && path.split('.').every(part =>
@@ -15,12 +15,9 @@ function thinkingIsOff(thinking: ThinkingPolicy, enabled?: boolean): boolean {
   return enabled === false || (thinking.mode === 'toggle' && thinking.defaultEnabled === false)
 }
 
-export function availableEffortLevels(policy: ReasoningPolicy, thinkingEnabled?: boolean): EffortLevel[] {
-  const { thinking, effort } = policy
-  if (effort.mode === 'none' || !isReasoningFieldPath(effort.field) || !Array.isArray(effort.levels)) return []
-  if ('field' in thinking && reasoningPathsOverlap(thinking.field, effort.field)) return []
-  if (thinkingIsOff(thinking, thinkingEnabled) && (thinking.mode === 'toggle' || effort.mode === 'budget')) return []
-  return LEVELS.filter(level => effort.levels.includes(level))
+// Only the provider decides which of these names a model accepts.
+export function availableEffortLevels(_policy: ReasoningPolicy, _thinkingEnabled?: boolean): EffortLevel[] {
+  return effortLevels()
 }
 
 function setPath(target: Record<string, unknown>, path: string, value: unknown): void {
@@ -57,14 +54,21 @@ export function removeEffortFields(target: Record<string, unknown>, policy?: Rea
   if (policy && 'field' in policy.effort && isReasoningFieldPath(policy.effort.field)) deletePath(target, policy.effort.field)
 }
 
-function budgetFor(policy: Extract<EffortPolicy, { mode: 'budget' }>, level: EffortLevel, outputLimit?: number): number {
-  const raw = policy.budgets[level] ?? policy.budgets[policy.defaultLevel ?? 'medium'] ?? 4096
-  const room = outputLimit === undefined ? Infinity : outputLimit - (policy.reserveOutputTokens ?? 0)
-  return Math.max(1, Math.floor(Math.min(raw, policy.maxBudget ?? Infinity, room > 0 ? room : (outputLimit ?? Infinity))))
+// Keep explicitly configured custom paths. Old none/budget presets and stale
+// protocol fields use the current protocol's standard name.
+export function requestEffortField(policy: ReasoningPolicy, protocol?: ModelProtocol): string {
+  const { effort, thinking } = policy
+  if (effort.mode === 'named' && isReasoningFieldPath(effort.field) &&
+      !('field' in thinking && reasoningPathsOverlap(thinking.field, effort.field)) &&
+      !(protocol && ['output_config.effort', 'reasoning.effort', 'reasoning_effort'].includes(effort.field))) {
+    return effort.field
+  }
+  return effortField(protocol ?? 'anthropic')
 }
 
 export function planReasoningRequest(input: {
   policy: ReasoningPolicy
+  protocol?: ModelProtocol
   requested?: EffortLevel | 'auto'
   outputLimit?: number
   suppressEffort?: boolean
@@ -77,25 +81,10 @@ export function planReasoningRequest(input: {
   levels: EffortLevel[]
 } {
   const { policy, outputLimit, thinkingEnabled, suppressEffort } = input
-  const { thinking, effort } = policy
+  const { thinking } = policy
   const off = thinkingIsOff(thinking, thinkingEnabled)
-  const gated = suppressEffort || (off && (thinking.mode === 'toggle' || effort.mode === 'budget'))
-  const levels = gated ? [] : availableEffortLevels(policy, thinkingEnabled)
-  const requested = gated || input.requested === 'auto' ? undefined : input.requested
-  const fallback = effort.mode === 'none' ? undefined : effort.defaultLevel
-  const unsupported = requested !== undefined && !levels.includes(requested)
-  const effective = requested && !unsupported ? requested : fallback && levels.includes(fallback) ? fallback : undefined
+  const effective = !suppressEffort && isEffortLevel(input.requested) ? input.requested : undefined
   const request = structuredClone(policy.extraBody ?? {})
-  if (gated) removeEffortFields(request, policy)
-  let applied: EffortLevel | 'auto' = 'auto'
-  if (effective && effort.mode === 'named') {
-    setPath(request, effort.field, effort.wireMap?.[effective] ?? effective)
-    applied = effort.appliedMap?.[effective] ?? effective
-  } else if (effective && effort.mode === 'budget') {
-    setPath(request, effort.field, budgetFor(effort, effective, outputLimit))
-    applied = effective
-  }
-
   if (off) {
     if ('field' in thinking && isReasoningFieldPath(thinking.field)) deletePath(request, thinking.field)
     if (thinking.mode === 'toggle') setPath(request, thinking.field, thinking.off)
@@ -110,11 +99,9 @@ export function planReasoningRequest(input: {
     setPath(request, thinking.field, thinking.on)
   }
 
-  return {
-    request,
-    applied,
-    downgraded: unsupported || (effective !== undefined && applied !== effective),
-    warnings: unsupported ? [`模型未声明支持 ${requested} 档，按自动处理`] : [],
-    levels,
-  }
+  // Sanitize last so neither extraBody nor a legacy toggle can reintroduce
+  // a stale effort. Keep adjacent summary, format and thinking settings.
+  removeEffortFields(request, policy)
+  if (effective) setPath(request, requestEffortField(policy, input.protocol), effective)
+  return { request, applied: effective ?? 'auto', downgraded: false, warnings: [], levels: effortLevels() }
 }

@@ -1,3 +1,4 @@
+import { isEffortError } from '../../utils/model/effortError.js'
 /** A query can yield an API error and return normally without throwing. */
 import type { Message } from '../../types/message.js'
 import { extractTextContent } from '../../utils/messages.js'
@@ -27,4 +28,9 @@ export function agentCompletionStatus(
 ): 'completed' | 'failed' | 'stopped' {
   if (aborted) return 'stopped'
   return error || agentRequestError(messages) ? 'failed' : 'completed'
+}
+
+/** Retrying an agent would otherwise bypass terminal errors at the HTTP layer. */
+export function canResumeAgentRequest(messages: readonly Message[], error: unknown): boolean {
+  return agentRequestErrorClass(messages) !== 'network' && !isEffortError(error)
 }

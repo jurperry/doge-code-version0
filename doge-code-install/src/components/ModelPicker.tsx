@@ -7,7 +7,7 @@ import { Box, Text } from '../ink.js'
 import { useKeybindings } from '../keybindings/useKeybinding.js'
 import { useAppState, useSetAppState } from '../state/AppState.js'
 import { getModelProfile } from '../utils/customApiStorage.js'
-import { convertEffortValueToLevel, type EffortLevel, getDefaultEffortForModel, getEffortEnvOverride, toPersistableEffort } from '../utils/effort.js'
+import { convertEffortValueToLevel, type EffortLevel, getEffortEnvOverride, toPersistableEffort } from '../utils/effort.js'
 import { suppressEffort } from '../utils/effortContext.js'
 import { getEffortCapability } from '../utils/model/effortCapabilities.js'
 import { getDefaultMainLoopModel, type ModelSetting, modelDisplayString, parseUserSpecifiedModel } from '../utils/model/model.js'
@@ -39,10 +39,7 @@ function effortForOption(value: string, thinkingEnabled: boolean) {
   if (isProfileSelection(value) && !getModelProfile(value)) return { levels: [], defaultLevel: undefined }
   const model = value === NO_PREFERENCE ? getDefaultMainLoopModel() : isProfileSelection(value) ? value : parseUserSpecifiedModel(value)
   const env = thinkingEnabled ? process.env : { ...process.env, CLAUDE_CODE_DISABLE_THINKING: '1' }
-  const capability = getEffortCapability(model, env)
-  if (capability.source === 'catalog') return capability
-  const level = convertEffortValueToLevel(getDefaultEffortForModel(model) ?? 'high')
-  return { levels: capability.levels, defaultLevel: capability.levels.includes(level) ? level : undefined }
+  return getEffortCapability(model, env)
 }
 
 export function ModelPicker({

@@ -74,7 +74,10 @@ export class SSHStreamRelay {
     this.send({
       type: 'control_request',
       request_id: this.initializeRequestId,
-      request: { subtype: 'initialize' },
+      request: {
+        subtype: 'initialize',
+        ...(process.env.DOGE_SSH_PROMPT_SUGGESTIONS === '1' ? { promptSuggestions: true } : {}),
+      },
     })
     return exited.then(code => {
       // 远端在握手完成前退出：原因作为 initialize 的错误应答交给宿主呈现

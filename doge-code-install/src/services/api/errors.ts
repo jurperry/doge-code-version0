@@ -1,3 +1,4 @@
+import { isEffortError } from '../../utils/model/effortError.js'
 import {
   APIConnectionError,
   APIConnectionTimeoutError,
@@ -556,6 +557,12 @@ export function getAssistantMessageFromError(
     messagesForAPI?: (UserMessage | AssistantMessage)[]
   },
 ): AssistantMessage {
+  if (isEffortError(error)) {
+    return createAssistantAPIErrorMessage({
+      content: API_ERROR_MESSAGE_PREFIX + ': 思考强度参数被拒绝。' + (error instanceof Error ? error.message : String(error)),
+      error: 'invalid_request',
+    })
+  }
   // Check for SDK timeout errors
   if (
     error instanceof APIConnectionTimeoutError ||

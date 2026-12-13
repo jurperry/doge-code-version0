@@ -8,6 +8,7 @@ type Source = AsyncIterable<Event> & { controller?: AbortController }
 /** A retry may replay only before a complete tool block has been dispatched. */
 export async function* recoverStream(
   acquire: (failure?: unknown, discardPartial?: boolean, continuation?: boolean) => AsyncGenerator<SystemAPIErrorMessage, Source | undefined>,
+  model?: string,
 ): AsyncGenerator<Event | SystemAPIErrorMessage> {
   let failure: unknown
   let continuation = false
@@ -36,7 +37,7 @@ export async function* recoverStream(
       // reader resets and truncated JSON are connection failures.
       failure = error
       if (error instanceof APIError && !(error instanceof APIConnectionError) && error.status === undefined && error.error) {
-        failure = streamAPIError(error.error, error.headers)
+        failure = streamAPIError(error.error, error.headers, model)
       } else if (error instanceof TypeError || error instanceof SyntaxError) {
         failure = new APIConnectionError({ message: `Stream connection failed: ${error.message}`, cause: error })
       }

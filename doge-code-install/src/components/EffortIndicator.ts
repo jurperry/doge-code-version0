@@ -22,6 +22,7 @@ export function getEffortNotificationText(
 ): string | undefined {
   if (!modelSupportsEffort(model)) return undefined
   const level = getDisplayedEffortLevel(model, effortValue)
+  if (!level) return undefined
   return `${effortLevelToSymbol(level)} ${level} · /effort`
 }
 

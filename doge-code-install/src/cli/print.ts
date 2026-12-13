@@ -300,7 +300,6 @@ import { getModelOptions } from 'src/utils/model/modelOptions.js'
 import {
   getAppliedEffortValue,
   getEffortEnvOverride,
-  resolveAppliedEffort,
 } from 'src/utils/effort.js'
 import { getEffortCapability } from 'src/utils/model/effortCapabilities.js'
 import { planEffortWire } from 'src/utils/model/effortGateway.js'
@@ -1208,6 +1207,7 @@ function runHeadlessStreaming(
     } | null
     pendingSuggestion: {
       type: 'prompt_suggestion'
+      result_uuid: UUID
       suggestion: string
       uuid: UUID
       session_id: string
@@ -1223,6 +1223,23 @@ function runHeadlessStreaming(
     lastEmitted: null,
     pendingSuggestion: null,
     pendingLastEmittedEntry: null,
+  }
+
+  // Invalidate the turn even before a fork exists. A connection change
+  // during ask() must never send the old context through the new route.
+  let suggestionRevision = 0
+  const cancelSuggestion = () => {
+    suggestionRevision++
+    suggestionState.abortController?.abort()
+    suggestionState.abortController = null
+    suggestionState.pendingSuggestion = null
+    suggestionState.pendingLastEmittedEntry = null
+  }
+  // StructuredIO consumes environment updates before the command loop.
+  // In particular a disabled composer must cancel an already running fork.
+  structuredIO.onEnvironmentChange = keys => {
+    if (keys.includes('CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION') ||
+        keys.includes('DOGE_ACTIVE_CONNECTION_ID') || keys.includes('ANTHROPIC_MODEL')) cancelSuggestion()
   }
 
   // Set up AWS auth status listener if enabled
@@ -2254,10 +2271,7 @@ function runHeadlessStreaming(
           }
 
           // Abort any in-flight suggestion generation and track acceptance
-          suggestionState.abortController?.abort()
-          suggestionState.abortController = null
-          suggestionState.pendingSuggestion = null
-          suggestionState.pendingLastEmittedEntry = null
+          cancelSuggestion()
           if (suggestionState.lastEmitted) {
             if (command.mode === 'prompt') {
               // SDK user messages enqueue ContentBlockParam[], not a plain string
@@ -2296,6 +2310,8 @@ function runHeadlessStreaming(
           // inside the closure.
           const cmd = command
           let desktopPromptReplayed = false
+          const turnRevision = suggestionRevision
+          let suggestionResultId: UUID | undefined
           try {
           await runWithWorkload(cmd.workload ?? options.workload, async () => {
             for await (const message of ask({
@@ -2391,6 +2407,12 @@ function runHeadlessStreaming(
                   output.enqueue(event)
                 }
 
+                // Only successful user turns may start a prediction. Keep its
+                // identity so delayed output cannot complete another draft.
+                suggestionResultId = message.subtype === 'success' && !message.is_error &&
+                  !('local_command' in message && message.local_command) && cmd.mode === 'prompt' && !cmd.isMeta
+                  ? message.uuid as UUID : undefined
+
                 // Hold-back: don't emit result while background agents are running.
                 // Workflow step children are exempt: their output is final the
                 // moment the model answers — the exit sweep (do-while below)
@@ -2464,7 +2486,7 @@ function runHeadlessStreaming(
 
           // Generate and emit prompt suggestion for SDK consumers
           if (
-            options.promptSuggestions &&
+            options.promptSuggestions && suggestionResultId && turnRevision === suggestionRevision &&
             !userInterrupted && !abortController?.signal.aborted &&
             !isEnvDefinedFalsy(process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION)
           ) {
@@ -2472,6 +2494,7 @@ function runHeadlessStreaming(
             // cast via unknown to reset narrowing.
             const state = suggestionState as unknown as typeof suggestionState
             state.abortController?.abort()
+            const resultId = suggestionResultId
             const localAbort = new AbortController()
             suggestionState.abortController = localAbort
 
@@ -2488,6 +2511,7 @@ function runHeadlessStreaming(
               // promise without a self-reference (which upsets TypeScript's flow analysis).
               const ref: { promise: Promise<void> | null } = { promise: null }
               ref.promise = (async () => {
+                const timeout = setTimeout(() => localAbort.abort(), 15000)
                 try {
                   const result = await tryGenerateSuggestion(
                     localAbort,
@@ -2499,6 +2523,7 @@ function runHeadlessStreaming(
                   if (!result || localAbort.signal.aborted) return
                   const suggestionMsg = {
                     type: 'prompt_suggestion' as const,
+                    result_uuid: resultId,
                     suggestion: result.suggestion,
                     uuid: randomUUID(),
                     session_id: getSessionId(),
@@ -2541,6 +2566,7 @@ function runHeadlessStreaming(
                   }
                   logError(toError(error))
                 } finally {
+                  clearTimeout(timeout)
                   if (suggestionState.inflightPromise === ref.promise) {
                     suggestionState.inflightPromise = null
                   }
@@ -3096,11 +3122,8 @@ function runHeadlessStreaming(
     userMessageEdit.interrupt()
     userInterrupted = true
     abortController?.abort()
-    suggestionState.abortController?.abort()
-    suggestionState.abortController = null
+    cancelSuggestion()
     suggestionState.lastEmitted = null
-    suggestionState.pendingSuggestion = null
-    suggestionState.pendingLastEmittedEntry = null
     // The lead may have accepted an intervening prompt while the workflow
     // retains its original controller. Always stop the workflow owner too.
     const workflows = Object.values(getAppState().tasks).filter(task => task.type === 'local_workflow' && task.status === 'running')
@@ -3354,6 +3377,7 @@ function runHeadlessStreaming(
           // notifySessionMetadataChanged that used to follow here is
           // now fired by onChangeAppState (with externalized mode name).
         } else if (message.request.subtype === 'set_model') {
+          cancelSuggestion()
           const requestedModel = message.request.model ?? 'default'
           const model =
             requestedModel === 'default'
@@ -4092,23 +4116,11 @@ function runHeadlessStreaming(
         } else if (message.request.subtype === 'get_settings') {
           const currentAppState = getAppState()
           const model = getMainLoopModel()
-          // Applied effort already includes capability clamp + gateway mapping,
-          // so it mirrors what actually goes to the API.
-          const thinkingEnabled = options.thinkingConfig?.type !== 'disabled' && !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING)
-          const effort = getAppliedEffortValue(model, currentAppState.effortValue, thinkingEnabled)
-          const capability = getEffortCapability(model, thinkingEnabled ? process.env : { ...process.env, CLAUDE_CODE_DISABLE_THINKING: '1' })
-          const modelConnection = getModelConnection()
-          const requested = resolveAppliedEffort(model, currentAppState.effortValue)
-          const effortWirePlan =
-            typeof effort === 'string'
-              ? planEffortWire({
-                  model,
-                  requested: typeof requested === 'string' ? requested : undefined,
-                  protocol: modelConnection.provider,
-                  baseURL: modelConnection.baseURL,
-                  thinkingEnabled,
-                })
-              : undefined
+          const effort = getAppliedEffortValue(model, currentAppState.effortValue)
+          const capability = getEffortCapability(model)
+          const effortWirePlan = typeof effort === 'string'
+            ? planEffortWire({ model, requested: effort, protocol: getModelConnection().provider })
+            : undefined
           // Requested value: env override wins over session state, mirroring
           // resolveAppliedEffort; null means "no explicit request".
           const envEffort = getEffortEnvOverride()
@@ -4125,12 +4137,11 @@ function runHeadlessStreaming(
               profileId: process.env.DOGE_ACTIVE_MODEL_PROFILE ?? null,
               // Numeric effort (ant-only) → null; SDK schema is string-level only.
               effort: typeof effort === 'string' ? effort : null,
-              // Gateway wire value after provider mapping (qwen budget mode has none).
-              wireEffort: effortWirePlan?.wireEffort ?? null,
+              // Auto omits the field. Explicit values are sent unchanged.
+              wireEffort: effortWirePlan?.applied ?? null,
               gateway: effortWirePlan?.gateway ?? null,
-              wireDetail: effortWirePlan?.detail ?? null,
-              // Requested (user/env) value vs applied exposes silent downgrades
-              // and unsupported-model drops to the App/IDE.
+              wireDetail: null,
+              // Kept separately for existing App/IDE clients.
               requestedEffort,
               supportsEffort: capability.supportsEffort,
               supportsMax: capability.supportsMax,

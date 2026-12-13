@@ -26,10 +26,9 @@ import {
   getAPIProvider,
   isFirstPartyAnthropicBaseUrl,
 } from 'src/utils/model/providers.js'
-import { getCatalogReasoningPolicy, getHostReasoningPolicy, hostResponseFields, removeEffortFields } from 'src/utils/model/reasoningPolicy.js'
+import { getHostReasoningPolicy, hostResponseFields, modelEffortError, removeEffortFields } from 'src/utils/model/reasoningPolicy.js'
 import { desktopBrowserPreference } from 'src/utils/playwrightMcp/common.js'
 import { limitBrowserToolSchemas, previousBrowserServer } from 'src/utils/playwrightMcp/browserIntent.js'
-import { suppressEffort } from 'src/utils/effortContext.js'
 import { recordAssistantUsageCorrection, recordNetworkRetryUsage } from 'src/utils/sessionStorage.js'
 import {
   convertAnthropicRequestToOpenAI,
@@ -86,7 +85,7 @@ import {
   getSonnet1mExpTreatmentEnabled,
 } from '../../utils/context.js'
 import { resolveAppliedEffort } from '../../utils/effort.js'
-import { recordEffortRejection } from '../../utils/model/effortCapabilities.js'
+import { isEffortError } from '../../utils/model/effortError.js'
 import { planEffortWire } from '../../utils/model/effortGateway.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { errorMessage } from '../../utils/errors.js'
@@ -186,7 +185,7 @@ import { CHROME_TOOL_SEARCH_INSTRUCTIONS } from 'src/utils/claudeInChrome/prompt
 import { getMaxThinkingTokensForModel } from 'src/utils/context.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
-import { type EffortValue, modelSupportsEffort } from 'src/utils/effort.js'
+import { type EffortValue } from 'src/utils/effort.js'
 import {
   isFastModeAvailable,
   isFastModeCooldown,
@@ -446,31 +445,6 @@ function should1hCacheTTL(querySource?: QuerySource): boolean {
   )
 }
 
-/**
- * A 400 that blames the effort/reasoning parameter means this endpoint/model
- * does not accept it. We disable it for the session and retry once without it
- * instead of surfacing a hard error to the user.
- */
-function isEffortRejectionError(error: unknown): boolean {
-  const candidate =
-    error instanceof APIError
-      ? error
-      : (error as { originalError?: unknown } | undefined)?.originalError
-  if (!(candidate instanceof APIError) || candidate.status !== 400) return false
-  const message = candidate.message ?? ''
-  // Only effort/reasoning_effort rejections; a thinking-budget 400 must not
-  // disable effort for the whole session.
-  return /effort|reasoning[_\s-]?effort/i.test(message)
-    && /invalid|unsupported|not support|unknown|unrecognized|unexpected/i.test(message)
-}
-
-/**
- * Configure effort parameters for API request.
- *
- * `effortValue` is already the gateway-mapped wire value (see
- * utils/model/effortGateway.ts): undefined means "nothing to send" — either the
- * user chose auto, or the gateway/model has no effort control.
- */
 function configureEffortParams(
   effortValue: EffortValue | undefined,
   outputConfig: BetaOutputConfig,
@@ -1533,32 +1507,16 @@ async function* queryModel(
   /** Plan for the most recent paramsFromContext() call (used by compat dispatch). */
   let currentEffortPlan: ReturnType<typeof planEffortWire> | undefined
 
-  /** Recompute per attempt so a runtime 400 rejection is honored on retry. */
   function resolveEffortWireForRequest(maxOutputTokens: number): EffortValue | undefined {
     const effort = resolveAppliedEffort(options.model, options.effortValue)
-    const effortAllowed =
-      typeof effort === 'number' ||
-      (effort !== undefined && modelSupportsEffort(options.model))
-    const hostPolicy = getHostReasoningPolicy(options.model)
-    const plan =
-      hostPolicy || (effortAllowed && typeof effort === 'string')
-        ? planEffortWire({
-            model: options.model,
-            requested: typeof effort === 'string' ? effort : undefined,
-            protocol: effortConnection.provider,
-            baseURL: effortConnection.baseURL,
-            thinkingEnabled:
-              thinkingConfig.type !== 'disabled' &&
-              !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING),
-            maxOutputTokens,
-          })
-        : undefined
-    currentEffortPlan = plan
-    if (typeof effort === 'number') return effort
-    if (hostPolicy) return plan?.wireEffort as EffortValue | undefined
-    return effortAllowed && plan
-      ? (plan.wireEffort as EffortValue | undefined)
-      : undefined
+    currentEffortPlan = planEffortWire({
+      model: options.model,
+      requested: typeof effort === 'string' ? effort : undefined,
+      protocol: effortConnection.provider,
+      thinkingEnabled: thinkingConfig.type !== 'disabled' && !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING),
+      maxOutputTokens,
+    })
+    return typeof effort === 'number' ? effort : currentEffortPlan.wireEffort
   }
 
   if (feature('PROMPT_CACHE_BREAK_DETECTION')) {
@@ -1660,7 +1618,7 @@ async function* queryModel(
         : []
     const extraBodyParams = getExtraBodyParams(bedrockBetas)
     const hostPolicy = getHostReasoningPolicy(options.model)
-    if (suppressEffort()) removeEffortFields(extraBodyParams, hostPolicy)
+    removeEffortFields(extraBodyParams, hostPolicy)
 
     // Retry overrides may reduce the budget but cannot exceed a catalog ceiling.
     const catalogLimit = catalogOutputLimit(options.model)
@@ -1995,7 +1953,7 @@ async function* queryModel(
             return createAnthropicStreamFromOpenAI({
               reader,
               model: params.model,
-              reasoningFields: hostResponseFields(getCatalogReasoningPolicy(options.model)),
+              reasoningFields: hostResponseFields(getHostReasoningPolicy(options.model)),
             }) as unknown as Stream<BetaRawMessageStreamEvent>
           }
 
@@ -2028,7 +1986,7 @@ async function* queryModel(
             signal,
           )
           queryCheckpoint('query_response_headers_received')
-          const display = getCatalogReasoningPolicy(options.model)?.response
+          const display = getHostReasoningPolicy(options.model)?.response
           return createAnthropicStreamFromResponses({
             reader,
             model: params.model,
@@ -2069,27 +2027,13 @@ async function* queryModel(
     async function* acquireStream(initialError?: unknown, discardPartial?: boolean, continuation?: boolean) {
       let generator = createGenerator(initialError, discardPartial, continuation)
       let hasAttemptedImageStripRetry = false
-      let hasAttemptedEffortFallback = false
       let e
       while (true) {
         try {
           e = await generator.next()
         } catch (errorFromRetry) {
-          // Effort parameter rejected by this endpoint/model: disable it for
-          // the session and retry once without it instead of failing the turn.
-          if (
-            !hasAttemptedEffortFallback &&
-            (currentEffortPlan?.wireEffort ||
-              currentEffortPlan?.extraBody) &&
-            isEffortRejectionError(errorFromRetry)
-          ) {
-            hasAttemptedEffortFallback = true
-            recordEffortRejection(options.model)
-            if (!retryBudget.consume()) throw errorFromRetry
-            retryBudget.terminalError = undefined
-            generator = createGenerator()
-            continue
-          }
+          const rejection = modelEffortError(errorFromRetry, options.model)
+          if (rejection) throw rejection
           // Image/vision capability rejection: the endpoint doesn't support
           // image blocks (common for third-party Anthropic-compatible endpoints
           // like GLM/DeepSeek/Qwen). Strip images from this request only - not
@@ -2135,7 +2079,7 @@ async function* queryModel(
       }
       return e.value as Stream<BetaRawMessageStreamEvent> | undefined
     }
-    stream = recoverStream(acquireStream) as unknown as Stream<BetaRawMessageStreamEvent>
+    stream = recoverStream(acquireStream, options.model) as unknown as Stream<BetaRawMessageStreamEvent>
 
     // reset state
     newMessages.length = 0
@@ -2621,6 +2565,8 @@ async function* queryModel(
     } catch (streamingError) {
       recordAttemptUsage(newMessages.length === 0, newMessages.length > 0)
       if (streamingError instanceof CannotRetryError || signal.aborted) throw streamingError
+      const rejection = modelEffortError(streamingError, options.model)
+      if (rejection) throw rejection
       if (newMessages.some(message => message.message.content.some(block => block.type === 'tool_use'))) throw streamingError
 
       if (streamingError instanceof APIUserAbortError) {
@@ -2796,7 +2742,7 @@ async function* queryModel(
     // threw 404s during iteration (caught by inner catch with fallback), but now
     // with raw streams, 404s are thrown during creation (caught here).
     const is404StreamCreationError =
-      !didFallBackToNonStreaming &&
+      !didFallBackToNonStreaming && !isEffortError(errorFromRetry) &&
       errorFromRetry instanceof CannotRetryError &&
       errorFromRetry.originalError instanceof APIError &&
       errorFromRetry.originalError.status === 404

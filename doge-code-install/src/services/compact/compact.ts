@@ -1,3 +1,4 @@
+import { isEffortError } from '../../utils/model/effortError.js'
 import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
 import uniqBy from 'lodash-es/uniqBy.js'
@@ -1242,6 +1243,7 @@ async function streamCompactSummary({
         const assistantText = assistantMsg
           ? getAssistantMessageText(assistantMsg)
           : null
+        if (assistantMsg?.isApiErrorMessage && isEffortError(assistantText)) return assistantMsg
         // Guard isApiErrorMessage: query() catches API errors (including
         // APIUserAbortError on ESC) and yields them as synthetic assistant
         // messages. Without this check, an aborted compact "succeeds" with

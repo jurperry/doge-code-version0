@@ -3,8 +3,7 @@ import { getModelProfile, modelProfileEnvPatch } from '../customApiStorage.js'
 import { isProfileSelection } from './profileIdentity.js'
 import { getModelEnvironment } from './runtimeModelContext.js'
 import { getAPIProvider, isFirstPartyAnthropicBaseUrl, type APIProvider } from './providers.js'
-import { clearHostReasoningDisables, disableHostReasoningPolicy, getHostReasoningPolicy, hostReasoningLevels, hostReasoningThinking, wasEffortRejected } from './reasoningPolicy.js'
-import { isEnvTruthy } from '../envUtils.js'
+import { getHostReasoningPolicy, hostReasoningThinking } from './reasoningPolicy.js'
 import type { EffortLevel } from 'src/entrypoints/sdk/runtimeTypes.js'
 
 /**
@@ -25,25 +24,9 @@ export const EFFORT_LEVELS = [
 
 export type { EffortLevel }
 
-export function recordEffortRejection(model: string): void {
-  disableHostReasoningPolicy(model)
-}
-
-export function clearEffortRejections(): void {
-  clearHostReasoningDisables()
-}
-
-/** Levels that need no `max_effort` declaration. */
-export const BASE_EFFORT_LEVELS = ['low', 'medium', 'high'] as const
-
 export type CapabilityProtocol = 'anthropic' | 'openai' | 'responses'
 export type ThinkingMode = 'adaptive' | 'budget' | 'none'
-export type CapabilitySource =
-  | 'disabled-env'
-  | 'always-env'
-  | 'catalog'
-  | 'builtin'
-  | 'default'
+export type CapabilitySource = 'catalog' | 'builtin'
 
 export interface EffortCapability {
   model: string
@@ -52,9 +35,7 @@ export interface EffortCapability {
   /** Non-official ANTHROPIC_BASE_URL — gateways such as GLM/DeepSeek/Kimi. */
   customEndpoint: boolean
   supportsEffort: boolean
-  /** `max`/`xhigh` gate. Public models: Claude Opus 4.8 only. */
   supportsMax: boolean
-  /** Accepted levels for the UI, already trimmed by the gates above. */
   levels: EffortLevel[]
   defaultLevel?: EffortLevel
   thinking: ThinkingMode
@@ -76,18 +57,11 @@ export function getEffortCapability(model: string, env = getModelEnvironment()):
   )
   const hostPolicy = getHostReasoningPolicy(model, env)
   const policy = hostPolicy ?? inferReasoningPolicy(protocol, env.ANTHROPIC_BASE_URL, model)
-  const disabled = isEnvTruthy(env.CLAUDE_CODE_DISABLE_EFFORT)
-  const rejected = wasEffortRejected(model, env)
-  const forced = !hostPolicy && isEnvTruthy(env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT)
-  const levels = disabled || rejected ? [] : forced ? [...BASE_EFFORT_LEVELS]
-    : hostReasoningLevels(policy, !isEnvTruthy(env.CLAUDE_CODE_DISABLE_THINKING))
-  const fallback = policy.effort.mode === 'none' ? undefined : policy.effort.defaultLevel
+  const levels = [...EFFORT_LEVELS]
   return {
     model, provider, protocol, customEndpoint, levels,
-    supportsEffort: levels.length > 0,
-    supportsMax: levels.some(level => level === 'max'),
-    defaultLevel: fallback && levels.some(level => level === fallback) ? fallback : undefined,
+    supportsEffort: true, supportsMax: true,
     thinking: hostReasoningThinking(policy),
-    source: disabled ? 'disabled-env' : rejected ? 'default' : forced ? 'always-env' : hostPolicy ? 'catalog' : 'builtin',
+    source: hostPolicy ? 'catalog' : 'builtin',
   }
 }

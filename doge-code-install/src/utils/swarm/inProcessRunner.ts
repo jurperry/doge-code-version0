@@ -68,7 +68,7 @@ import { PANEL_GRACE_MS } from '../../utils/task/framework.js'
 import { emitTaskApiRetryProgress, emitTaskProgress, isAgentApiRetryMessage } from '../../utils/task/sdkProgress.js'
 import { tokenCountWithEstimation } from '../../utils/tokens.js'
 import { createAgentId } from '../../utils/uuid.js'
-import { agentRequestError, agentRequestErrorClass } from '../../tools/AgentTool/agentCompletion.js'
+import { agentRequestError, canResumeAgentRequest } from '../../tools/AgentTool/agentCompletion.js'
 import {
   AGENT_API_ERROR_RESUME_BACKOFF_MS,
   AGENT_API_ERROR_RESUME_MAX,
@@ -1416,7 +1416,7 @@ export async function runInProcessTeammate(
             // 网络类终结不续跑（agentCompletion.agentRequestErrorClass）：
             // 断连/超时已跑满 10 轮网络预算，续跑只会整额重付；API 类
             //（429/5xx——限额重置/网关抖动）才值得剥尾续跑
-            if (agentRequestErrorClass(roundMessages) === 'network') break
+            if (!canResumeAgentRequest(roundMessages, apiError)) break
             if (resumeAttempt >= AGENT_API_ERROR_RESUME_MAX) break
             logForDebugging(
               `[inProcessRunner] ${identity.agentId}: API error, resuming round (attempt ${resumeAttempt + 1}/${AGENT_API_ERROR_RESUME_MAX}): ${apiError.message}`,
