@@ -1,3 +1,4 @@
+import { normalizeModelOptions, normalizePolicy, type ModelOptions } from './catalogOptions.js'
 import { wasLegacyDefault } from './legacyReasoningDefaults.js'
 import { inferReasoningPolicy as inferCatalogReasoningPolicy } from './modelPresets.js'
 export { inferCatalogReasoningPolicy }
@@ -42,10 +43,9 @@ export type EffortPolicy =
   | {
       mode: 'named'
       field: string
-      levels: EffortLevel[]
       defaultLevel?: EffortLevel
-      wireMap?: Partial<Record<EffortLevel, string>>
-      appliedMap?: Partial<Record<EffortLevel, EffortLevel>>
+      /** Read-only compatibility for catalogs predating explicit allowedEfforts. */
+      levels?: EffortLevel[]
     }
   | {
       mode: 'budget'
@@ -63,6 +63,7 @@ export interface ResponsePolicy {
 }
 
 export interface ReasoningPolicy {
+  allowedEfforts?: EffortLevel[]
   preset: ReasoningPresetId
   thinking: ThinkingPolicy
   effort: EffortPolicy
@@ -70,9 +71,8 @@ export interface ReasoningPolicy {
   extraBody?: Record<string, unknown>
 }
 
-export interface CatalogModel {
+export interface CatalogModel extends ModelOptions {
   reasoningSource?: 'auto' | 'manual'
-  inputModality?: 'text' | 'image-text'
   id: string
   upstreamModel: string
   displayName: string
@@ -192,11 +192,11 @@ function normalizeCatalog(raw: unknown): ModelCatalog | undefined {
             ? rawModel.displayName.trim()
             : upstreamModel,
           ...(typeof rawModel.contextWindow === 'number' ? { contextWindow: rawModel.contextWindow } : {}),
-          ...(rawModel.inputModality === 'text' || rawModel.inputModality === 'image-text' ? { inputModality: rawModel.inputModality } : {}),
+          ...normalizeModelOptions(rawModel),
           ...(typeof rawModel.maxOutputTokens === 'number' && Number.isSafeInteger(rawModel.maxOutputTokens) && rawModel.maxOutputTokens > 0 ? { maxOutputTokens: rawModel.maxOutputTokens } : {}),
           ...(saved || rawModel.reasoningSource === 'auto' ? {
             reasoningSource: automatic ? 'auto' as const : 'manual' as const,
-            reasoning: automatic ? inferCatalogReasoningPolicy(protocol, baseURL, upstreamModel) : saved,
+            reasoning: normalizePolicy(automatic ? inferCatalogReasoningPolicy(protocol, baseURL, upstreamModel) : saved!, saved?.allowedEfforts),
           } : {}),
         })
       }
@@ -374,6 +374,14 @@ function profileConnectionKey(profile: CatalogProfile): string {
     || `${profile.provider ?? 'anthropic'}|${profile.baseURL ?? ''}`
 }
 
+function resetConnectionPolicies(connection: CatalogConnection): void {
+  for (const model of connection.models) {
+    const policy = inferCatalogReasoningPolicy(connection.protocol, connection.baseURL, model.upstreamModel)
+    model.reasoning = normalizePolicy(policy, model.reasoning?.allowedEfforts)
+    model.reasoningSource = 'auto'
+  }
+}
+
 function mergeCatalogModel(
   existing: CatalogModel | undefined,
   incoming: CatalogModel,
@@ -510,7 +518,7 @@ export function endpointToCatalog(endpoint: CatalogEndpoint, existing?: ModelCat
       if (endpoint.model?.trim()) {
         target.defaultModelId = ensureConnectionModel(target, endpoint.model)
       }
-      if (endpointChanged) for (const item of target.models) delete item.reasoning
+      if (endpointChanged) resetConnectionPolicies(target)
       for (const item of target.models) {
         item.reasoning ??= inferCatalogReasoningPolicy(target.protocol, target.baseURL, item.upstreamModel)
       }
@@ -602,7 +610,7 @@ export function endpointToCatalog(endpoint: CatalogEndpoint, existing?: ModelCat
     else delete connection.roles
     if (protocolChanged) {
       // A protocol change invalidates the old request fields.
-      for (const model of connection.models) delete model.reasoning
+      resetConnectionPolicies(connection)
     }
 
     for (const profile of group) {
@@ -633,7 +641,7 @@ export function endpointToCatalog(endpoint: CatalogEndpoint, existing?: ModelCat
   if (endpoint.apiKey !== undefined) activeConnection.apiKey = endpoint.apiKey
   if (endpoint.authTokenType !== undefined) activeConnection.authTokenType = endpoint.authTokenType
   if (topLevelEndpointChanged) {
-    for (const model of activeConnection.models) delete model.reasoning
+    resetConnectionPolicies(activeConnection)
   }
   for (const model of activeConnection.models) {
     model.reasoning ??= inferCatalogReasoningPolicy(activeConnection.protocol, activeConnection.baseURL, model.upstreamModel)

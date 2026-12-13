@@ -15,9 +15,12 @@ function thinkingIsOff(thinking: ThinkingPolicy, enabled?: boolean): boolean {
   return enabled === false || (thinking.mode === 'toggle' && thinking.defaultEnabled === false)
 }
 
-// Only the provider decides which of these names a model accepts.
-export function availableEffortLevels(_policy: ReasoningPolicy, _thinkingEnabled?: boolean): EffortLevel[] {
-  return effortLevels()
+// Only explicit selections restrict the menu. Never infer support from a model name.
+export function availableEffortLevels(policy?: ReasoningPolicy, _thinkingEnabled?: boolean): EffortLevel[] {
+  const selected = policy?.allowedEfforts
+  const all = effortLevels()
+  const levels = Array.isArray(selected) ? all.filter(level => selected.includes(level)) : []
+  return levels.length ? levels : all
 }
 
 function setPath(target: Record<string, unknown>, path: string, value: unknown): void {
@@ -83,7 +86,8 @@ export function planReasoningRequest(input: {
   const { policy, outputLimit, thinkingEnabled, suppressEffort } = input
   const { thinking } = policy
   const off = thinkingIsOff(thinking, thinkingEnabled)
-  const effective = !suppressEffort && isEffortLevel(input.requested) ? input.requested : undefined
+  const levels = availableEffortLevels(policy)
+  const effective = !suppressEffort && isEffortLevel(input.requested) && levels.includes(input.requested) ? input.requested : undefined
   const request = structuredClone(policy.extraBody ?? {})
   if (off) {
     if ('field' in thinking && isReasoningFieldPath(thinking.field)) deletePath(request, thinking.field)
@@ -103,5 +107,5 @@ export function planReasoningRequest(input: {
   // a stale effort. Keep adjacent summary, format and thinking settings.
   removeEffortFields(request, policy)
   if (effective) setPath(request, requestEffortField(policy, input.protocol), effective)
-  return { request, applied: effective ?? 'auto', downgraded: false, warnings: [], levels: effortLevels() }
+  return { request, applied: effective ?? 'auto', downgraded: false, warnings: [], levels }
 }
