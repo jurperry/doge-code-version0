@@ -20,7 +20,7 @@ export function effortLevels(): EffortLevel[] {
 }
 
 function named(field: string): EffortPolicy {
-  return { mode: 'named', field, levels: [...LEVELS] }
+  return { mode: 'named', field }
 }
 
 function noThinking(): ThinkingPolicy {

@@ -1,3 +1,4 @@
+import { acceptsImages } from '../utils/model/catalogOptions.js'
 import { catalogConnectionForRequest } from '../utils/model/modelCatalog.js'
 import { isTextOnlyModel } from '../utils/model/inputModality.js'
 import { createServer, type Server } from 'http'
@@ -77,7 +78,7 @@ export async function startSSHAuthProxy(): Promise<SSHAuthProxy> {
       const url = new URL(req.url ?? '/', 'http://doge-ssh.local')
       let body: BodyInit | undefined = req.method === 'GET' || req.method === 'HEAD' ? undefined : req as unknown as BodyInit
       const models = catalogConnectionForRequest(getModelEnvironment())?.connection.models
-      if (body && models?.some(model => model.inputModality === 'text')) {
+      if (body && models?.some(model => !acceptsImages(model))) {
         const chunks: Buffer[] = []
         let size = 0
         for await (const chunk of req) {
@@ -95,7 +96,7 @@ export async function startSSHAuthProxy(): Promise<SSHAuthProxy> {
         }
         if (payload && isTextOnlyModel(String(payload.model ?? 'default')) && containsMedia(payload.messages ?? payload.input)) {
           res.writeHead(400, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ error: { message: '当前模型仅支持文本，请移除图文附件或切换模型' } }))
+          res.end(JSON.stringify({ error: { message: '当前模型未启用图片输入，请移除图文附件或切换模型' } }))
           return
         }
         body = raw

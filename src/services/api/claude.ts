@@ -1354,7 +1354,7 @@ async function* queryModel(
   if (textOnly) {
     const latest = messagesForAPI.at(-1)
     if (latest?.type === 'user' && Array.isArray(latest.message.content) && latest.message.content.some(isMedia)) {
-      throw new Error('当前模型仅支持文本，请移除图片或 PDF，或切换至图文模型')
+      throw new Error('当前模型未启用图片输入，请移除图片或 PDF，或切换至图文模型')
     }
   }
   messagesForAPI = stripExcessMediaItems(

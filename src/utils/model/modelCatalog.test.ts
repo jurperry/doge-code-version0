@@ -87,6 +87,17 @@ test('model and provider menus preserve connection identity, including same-name
   expect(saved.connections).toEqual(savedConnections)
 })
 
+test('explicit choices survive selection and only checked levels are advertised', () => {
+  const catalog = catalogWithThreeModels()
+  const model = catalog.connections[0]!.models[0]!
+  model.inputModalities = ['audio', 'video']
+  model.reasoning = { ...inferCatalogReasoningPolicy('openai', undefined, 'model-a'), allowedEfforts: ['max', 'low', 'low'] }
+  writeModelCatalog(catalog)
+  const saved = readModelCatalog()!.connections[0]!.models[0]!
+  expect(saved.inputModalities).toEqual(['text', 'audio', 'video'])
+  expect(getEffortCapability('model-a').levels).toEqual(['low', 'max'])
+})
+
 test('projection never fabricates roles and preserves models + reasoning', () => {
   const catalog = catalogWithThreeModels()
   catalog.connections[0]!.models[0]!.reasoning = {
@@ -183,8 +194,7 @@ test('legacy migration preserves the context window and materializes the reasoni
   expect(migrated.connections[0]?.models[0]?.reasoning?.preset).toBe('deepseek')
   expect(migrated.connections[0]?.models[0]?.contextWindow).toBe(1_000_000)
   expect(migrated.connections[0]?.models[0]?.reasoning?.effort).toMatchObject({
-    field: 'reasoning_effort',
-    levels: ['low', 'medium', 'high', 'xhigh', 'max'],
+    field: 'reasoning_effort', mode: 'named',
   })
 })
 
@@ -203,6 +213,7 @@ test('legacy migration gives the active duplicate profile context window priorit
 
 test('custom Responses refreshes previous automatic summaries and preserves manual choices', () => {
   const previous = inferCatalogReasoningPolicy('responses', 'https://api.openai.com/v1', 'gpt-5.6-sol')
+  const legacy = { ...previous, effort: { ...previous.effort, levels: ['low', 'medium', 'high', 'xhigh', 'max'] } }
   expect(previous.thinking).toEqual({ mode: 'value', field: 'reasoning.summary', value: 'auto' })
   writeFileSync(join(dir, 'model-catalog.json'), JSON.stringify({
     modelCatalog: {
@@ -211,7 +222,7 @@ test('custom Responses refreshes previous automatic summaries and preserves manu
         id: 'responses', name: 'Responses', protocol: 'responses', baseURL: 'https://gateway.example/v1',
         models: [undefined, 'auto', 'manual'].map((reasoningSource, index) => ({
           id: 'gpt-' + index, upstreamModel: 'gpt-5.6-test-' + index, displayName: 'GPT ' + index,
-          reasoningSource, reasoning: previous,
+          reasoningSource, reasoning: legacy,
         })),
       }],
     },
@@ -232,7 +243,7 @@ test('changing connection protocol rewires/rematerializes model policies', () =>
       models: [{
         id: 'm1', upstreamModel: 'DeepSeek-V4.1-Flash', displayName: 'DeepSeek',
         reasoning: {
-          preset: 'deepseek', thinking: { mode: 'always' },
+          preset: 'deepseek', thinking: { mode: 'always' }, allowedEfforts: ['low', 'max'],
           effort: { mode: 'named', field: 'output_config.effort', levels: ['low', 'high', 'max'] },
           response: { openaiFields: ['reasoning_content', 'reasoning'], display: 'full' },
         },
@@ -252,6 +263,7 @@ test('changing connection protocol rewires/rematerializes model policies', () =>
   const topOnly = catalogToEndpoint(catalog)
   topOnly.provider = 'openai'
   const nextTopOnly = endpointToCatalog(topOnly, catalog)
+  expect(nextTopOnly.connections[0]?.models[0]?.reasoning?.allowedEfforts).toEqual(['low', 'max'])
   expect(nextTopOnly.connections[0]?.protocol).toBe('openai')
   expect(nextTopOnly.connections[0]?.models[0]?.reasoning?.effort).toMatchObject({ field: 'reasoning_effort' })
 })

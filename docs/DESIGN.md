@@ -43,7 +43,7 @@ Doge Code（`@doge-code/cli`，命令 `doge`）是 Claude Code 的第三方 Fork
 
 **双密钥互斥**：`DOGE_API_KEY` → SDK `apiKey` → `x-api-key`；`ANTHROPIC_AUTH_TOKEN` → `Authorization: Bearer`。并存时 `src/utils/apiKeyExclusivity.ts` `enforceApiKeyExclusivity()` 在 settings env 落地后按激活 profile 的 `authTokenType` 裁决：删除落败一方并告警，不拒绝启动（ssh auth-proxy/CCD 场景跳过）。其余认证：`ANTHROPIC_CUSTOM_HEADERS`（每行 `Name: Value`）、`CLAUDE_CODE_OAUTH_TOKEN(_FILE_DESCRIPTOR)`、`DOGE_ACTIVE_MODEL_PROFILE`/`DOGE_ACTIVE_CONNECTION_ID`。
 
-**Reasoning / effort 网关**：`CLAUDE_CODE_EFFORT_LEVEL` 或用户设置选择 `low/medium/high/xhigh/max`，显式自动档不发送强度。`reasoningRequest.ts` 处理思考开关、独立预算和请求字段，`effortGateway.ts` 对接协议，支持目录指定的字段路径。旧模型能力表、映射和上限不再限制用户选择。`effortError.ts` 识别协议字段、服务端参数错误及嵌套错误。强度拒绝直接向上报告，跳过重连、非流式回退和代理自动续跑。摘要和思考内容显示独立配置。
+**Reasoning / effort 网关**：`CLAUDE_CODE_EFFORT_LEVEL` 或用户设置选择 `low/medium/high/xhigh/max`，显式自动档不发送强度。`reasoningRequest.ts` 处理思考开关、独立预算和请求字段，`effortGateway.ts` 对接协议，支持目录指定的字段路径。目录的 `reasoning.allowedEfforts` 仅记录手动勾选，空时开放五档。旧预设档位和映射不再写入。模型的 `inputModalities` 必含文本，图片、音频和视频独立声明，图片输入检查只认图片选项。`effortError.ts` 识别协议字段、服务端参数错误及嵌套错误。强度拒绝直接向上报告，跳过重连、非流式回退和代理自动续跑。摘要和思考内容显示独立配置。
 
 ## 4. 模型目录与路由
 

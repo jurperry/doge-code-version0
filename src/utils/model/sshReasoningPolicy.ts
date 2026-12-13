@@ -1,3 +1,4 @@
+import { acceptsImages } from './catalogOptions.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { catalogConnectionForRequest, type ReasoningPolicy } from './modelCatalog.js'
 
@@ -14,10 +15,10 @@ export function sshReasoningEnvironment(env: NodeJS.ProcessEnv = process.env): R
     const { reasoning } = model
     if (!reasoning) return []
     // Connection routing, credentials and arbitrary request extensions stay local.
-    const { preset, thinking, effort, response } = reasoning
-    return [[modelKey(model.upstreamModel), { preset, thinking, effort, response }]]
+    const { preset, thinking, effort, response, allowedEfforts } = reasoning
+    return [[modelKey(model.upstreamModel), { preset, thinking, effort, response, allowedEfforts }]]
   }))
-  const textModels = connection.models.filter(m => m.inputModality === 'text').map(m => modelKey(m.upstreamModel))
+  const textModels = connection.models.filter(m => !acceptsImages(m)).map(m => modelKey(m.upstreamModel))
   return { [ENV_KEY]: JSON.stringify({ connectionId: connection.id, policies, textModels } satisfies Snapshot) }
 }
 

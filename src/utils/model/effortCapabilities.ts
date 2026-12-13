@@ -1,3 +1,4 @@
+import { availableEffortLevels } from './reasoningRequest.js'
 import { inferReasoningPolicy } from './modelPresets.js'
 import { getModelProfile, modelProfileEnvPatch } from '../customApiStorage.js'
 import { isProfileSelection } from './profileIdentity.js'
@@ -57,10 +58,10 @@ export function getEffortCapability(model: string, env = getModelEnvironment()):
   )
   const hostPolicy = getHostReasoningPolicy(model, env)
   const policy = hostPolicy ?? inferReasoningPolicy(protocol, env.ANTHROPIC_BASE_URL, model)
-  const levels = [...EFFORT_LEVELS]
+  const levels = availableEffortLevels(policy)
   return {
     model, provider, protocol, customEndpoint, levels,
-    supportsEffort: true, supportsMax: true,
+    supportsEffort: true, supportsMax: levels.includes('max'),
     thinking: hostReasoningThinking(policy),
     source: hostPolicy ? 'catalog' : 'builtin',
   }
