@@ -1,3 +1,4 @@
+import { modelEffortError } from '../../utils/model/reasoningPolicy.js'
 import { APIConnectionError, APIError } from '@anthropic-ai/sdk'
 import { randomUUID } from 'node:crypto'
 import { joinBaseUrl } from './joinBaseUrl.js'
@@ -520,6 +521,10 @@ export async function createOpenAICompatStream(
     } catch {
       responseText = ''
     }
+    const rejection = modelEffortError(responseText, request.model)
+    if (rejection) {
+      throw new APIError(response.status, undefined, rejection.message, response.headers)
+    }
     if (includeUsage && (response.status === 400 || response.status === 422) &&
         /\b(?:stream_options|include_usage)\b/i.test(responseText) &&
         !isTransientUpstreamError(response.status, responseText)) {
@@ -712,7 +717,7 @@ export async function* createAnthropicStreamFromOpenAI(input: {
         if (!data) continue
         if (data === '[DONE]') break readStream
         const chunk = JSON.parse(data) as OpenAIStreamChunk
-        if ((chunk as any)?.error) throw streamAPIError(chunk)
+        if ((chunk as any)?.error) throw streamAPIError(chunk, undefined, input.model)
         if (!chunk || typeof chunk !== 'object') {
           throw new Error(
             `[openaiCompat] invalid stream chunk: ${String(data).slice(0, 500)}`,

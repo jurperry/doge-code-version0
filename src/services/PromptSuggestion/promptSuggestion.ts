@@ -139,7 +139,9 @@ export async function tryGenerateSuggestion(
   }
 
   const assistantTurnCount = count(messages, m => m.type === 'assistant')
-  if (assistantTurnCount < 2) {
+  // Interactive CLI keeps its warm-up. A desktop composer can use the
+  // first successful reply, subject to the same cache and permission guards.
+  if (assistantTurnCount < (source === 'sdk' ? 1 : 2)) {
     logSuggestionSuppressed('early_conversation', undefined, undefined, source)
     return null
   }
@@ -282,6 +284,7 @@ NEVER SUGGEST:
 
 Stay silent if the next step isn't obvious from what the user said.
 
+Use the same language as the user's latest request. For Chinese, use a short natural phrase without inserting spaces.
 Format: 2-12 words, match the user's style. Or nothing.
 
 Reply with ONLY the suggestion, no quotes or explanation.`
@@ -322,6 +325,7 @@ export async function generateSuggestion(
     canUseTool,
     querySource: 'prompt_suggestion',
     forkLabel: 'prompt_suggestion',
+    maxTurns: 1,
     overrides: {
       abortController,
     },
@@ -329,8 +333,7 @@ export async function generateSuggestion(
     skipCacheWrite: true,
   })
 
-  // Check ALL messages - model may loop (try tool → denied → text in next message)
-  // Also extract the requestId from the first assistant message for RL dataset joins
+  // A streamed response may contain multiple assistant blocks.
   const firstAssistantMsg = result.messages.find(m => m.type === 'assistant')
   const generationRequestId =
     firstAssistantMsg?.type === 'assistant'
@@ -338,7 +341,7 @@ export async function generateSuggestion(
       : null
 
   for (const msg of result.messages) {
-    if (msg.type !== 'assistant') continue
+    if (msg.type !== 'assistant' || msg.isApiErrorMessage) continue
     const textBlock = msg.message.content.find(b => b.type === 'text')
     if (textBlock?.type === 'text') {
       const suggestion = textBlock.text.trim()
@@ -366,6 +369,7 @@ export function shouldFilterSuggestion(
 
   const filters: Array<[string, () => boolean]> = [
     ['done', () => lower === 'done'],
+    ['meta_zh', () => /^(?:无|没有|暂无|无建议|暂无建议|没有建议|保持沉默|不需要|谢谢|很好|好的|不用了|没问题)[。！!]*$/u.test(suggestion)],
     [
       'meta_text',
       () =>
@@ -397,6 +401,8 @@ export function shouldFilterSuggestion(
       'too_few_words',
       () => {
         if (wordCount >= 2) return false
+        // Chinese and Japanese phrases normally contain no spaces.
+        if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(suggestion) && [...suggestion].length >= 2) return false
         // Allow slash commands — these are valid user commands
         if (suggestion.startsWith('/')) return false
         // Allow common single-word inputs that are valid user commands

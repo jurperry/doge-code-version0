@@ -1,3 +1,5 @@
+import { modelEffortError } from '../../utils/model/reasoningPolicy.js'
+import { isEffortError } from '../../utils/model/effortError.js'
 import { feature } from 'bun:bundle'
 import type Anthropic from '@anthropic-ai/sdk'
 import {
@@ -130,6 +132,7 @@ export type RetryErrorClass = 'network' | 'api'
  * NetworkRetryStatus 的展示前缀同口径；代理级续跑豁免门只认 network。
  */
 export function retryErrorClass(error: unknown): RetryErrorClass {
+  if (isEffortError(error)) return 'api'
   if (error instanceof APIConnectionError) return 'network'
   if (error instanceof APIError && error.status === 408) return 'network'
   return 'api'
@@ -349,6 +352,8 @@ export async function* withRetry<T>(
       return await operation(client, budget.retriesUsed + 1, retryContext)
     } catch (error) {
       if (options.signal?.aborted || error instanceof APIUserAbortError) throw new APIUserAbortError()
+      const rejection = modelEffortError(error, options.model)
+      if (rejection) throw terminalError(rejection)
       lastError = error
       logForDebugging(
         `API error (attempt ${attempt}/${maxRetries + 1}): ${error instanceof APIError ? `${error.status} ${error.message}` : errorMessage(error)}`,

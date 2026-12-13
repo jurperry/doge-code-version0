@@ -1,6 +1,7 @@
+import { isEffortError } from './effortError.js'
 import type { EffortLevel } from './effortCapabilities.js'
 import { catalogPolicyForModel, type ReasoningPolicy } from './modelCatalog.js'
-import { availableEffortLevels, planReasoningRequest, removeEffortFields } from './reasoningRequest.js'
+import { availableEffortLevels, requestEffortField, planReasoningRequest, removeEffortFields } from './reasoningRequest.js'
 import { getModelEnvironment } from './runtimeModelContext.js'
 import { sshReasoningPolicy, usesSshModelTunnel } from './sshReasoningPolicy.js'
 
@@ -15,7 +16,7 @@ export type HostReasoningPolicy = ReasoningPolicy
 export { removeEffortFields }
 
 export interface HostReasoningPlan {
-  wireEffort?: string
+  wireEffort?: EffortLevel
   extraBody?: Record<string, unknown>
   applied?: EffortLevel
   downgraded: boolean
@@ -27,34 +28,6 @@ export interface HostReasoningPlan {
   responseFields: string[]
 }
 
-/** 运行时 400 后禁用该模型的 host policy，直到进程结束；防止重试继续发同一参数。 */
-const disabledHostModels = new Set<string>()
-
-export function disableHostReasoningPolicy(model: string): void {
-  disabledHostModels.add(reasoningRouteKey(model))
-}
-
-export function clearHostReasoningDisables(): void {
-  disabledHostModels.clear()
-}
-
-function normalizeModelId(model: string): string {
-  return model.toLowerCase().trim().replace(/\[(?:1|2)m\]$/i, '').replace(/@\d+$/i, '')
-}
-
-function reasoningRouteKey(model: string, env = getModelEnvironment()): string {
-  return JSON.stringify([
-    env.DOGE_ACTIVE_CONNECTION_ID || env.DOGE_ACTIVE_MODEL_PROFILE,
-    env.CLAUDE_CODE_COMPATIBLE_API_PROVIDER,
-    env.ANTHROPIC_BASE_URL?.trim().replace(/\/+$/, ''),
-    normalizeModelId(model),
-  ])
-}
-
-export function wasEffortRejected(model: string, env = getModelEnvironment()): boolean {
-  return disabledHostModels.has(reasoningRouteKey(model, env))
-}
-
 function isPolicy(value: unknown): value is HostReasoningPolicy {
   if (!value || typeof value !== 'object') return false
   const p = value as HostReasoningPolicy
@@ -63,15 +36,19 @@ function isPolicy(value: unknown): value is HostReasoningPolicy {
 
 /** Read the model's policy from the catalog (active connection first). */
 export function getHostReasoningPolicy(model: string, env = getModelEnvironment()): HostReasoningPolicy | undefined {
-  return wasEffortRejected(model, env) ? undefined : getCatalogReasoningPolicy(model, env)
-}
-
-/** Response display rules still apply after a wire-parameter rejection. */
-export function getCatalogReasoningPolicy(model: string, env = getModelEnvironment()): HostReasoningPolicy | undefined {
   const policy = usesSshModelTunnel(env)
     ? sshReasoningPolicy(model, env)
     : catalogPolicyForModel(model, undefined, env)
   return isPolicy(policy) ? policy : undefined
+}
+
+// Normalize a provider's custom field name once, before any fallback or
+// transport-specific error handling can discard the original parameter.
+export function modelEffortError(error: unknown, model: string): Error | undefined {
+  if (isEffortError(error)) return error instanceof Error ? error : new Error(String(error))
+  const effort = getHostReasoningPolicy(model)?.effort
+  if (effort?.mode !== 'named' || !isEffortError(error, effort.field)) return
+  return new Error('思考强度参数被拒绝。' + (error instanceof Error ? error.message : String(error)), { cause: error })
 }
 
 export function hostReasoningLevels(policy: HostReasoningPolicy | undefined, thinkingEnabled?: boolean): EffortLevel[] {
@@ -97,6 +74,7 @@ export function hostResponseFields(policy: HostReasoningPolicy | undefined): str
 /** Adapt the catalog's wire plan to the CLI's Anthropic output_config path. */
 export function planHostReasoning(input: {
   policy: HostReasoningPolicy
+  protocol?: import('./modelCatalog.js').ModelProtocol
   requested: EffortLevel | undefined
   maxOutputTokens?: number
   suppressEffort?: boolean
@@ -107,10 +85,10 @@ export function planHostReasoning(input: {
     ...input,
     outputLimit: maxOutputTokens,
   })
-  let wireEffort: string | undefined
-  if (applied !== 'auto' && policy.effort.mode === 'named' && policy.effort.field === 'output_config.effort') {
+  let wireEffort: EffortLevel | undefined
+  if (applied !== 'auto' && requestEffortField(policy, input.protocol) === 'output_config.effort') {
     const output = request.output_config as Record<string, unknown>
-    wireEffort = output.effort as string
+    wireEffort = applied
     delete output.effort
     if (Object.keys(output).length === 0) delete request.output_config
   }

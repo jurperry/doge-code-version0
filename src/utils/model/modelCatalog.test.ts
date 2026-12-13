@@ -76,8 +76,8 @@ test('model and provider menus preserve connection identity, including same-name
     expect.objectContaining({ value: secondChoice, description: 'Custom model(second)' }),
   ])
   expect(getProviderEntries().map(entry => [entry.profile.id, entry.model])).toEqual([['c1', 'model-a'], ['c/2:x', 'model-b']])
-  expect(getEffortCapability(firstChoice)).toMatchObject({ levels: ['low', 'xhigh'], defaultLevel: 'xhigh' })
-  expect(getEffortCapability(secondChoice).levels).toEqual([])
+  expect(getEffortCapability(firstChoice).levels).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+  expect(getEffortCapability(secondChoice).levels).toEqual(getEffortCapability(firstChoice).levels)
   expect(matchModelProfile(profiles, secondChoice, {})).toMatchObject({
     model: 'model-b', catalogModelId: 'm2', apiKey: 'different-fake-key', contextWindow: 300_000,
   })
@@ -260,7 +260,7 @@ test('retired Claude presets leave protocol controls to the user', () => {
   for (const base of ['https://api.anthropic.com', 'https://gateway.test']) {
     const policy = inferCatalogReasoningPolicy('anthropic', base, 'claude-sonnet-4-5')
     expect(policy.thinking).toEqual({ mode: 'none' })
-    expect(policy.effort).toEqual({ mode: 'none' })
+    expect(policy.effort).toMatchObject({ mode: 'named', field: 'output_config.effort' })
   }
 })
 

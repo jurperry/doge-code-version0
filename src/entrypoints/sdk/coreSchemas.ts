@@ -1828,6 +1828,7 @@ export const SDKPromptSuggestionMessageSchema = lazySchema(() =>
   z
     .object({
       type: z.literal('prompt_suggestion'),
+      result_uuid: UUIDPlaceholder().optional(),
       suggestion: z.string(),
       uuid: UUIDPlaceholder(),
       session_id: z.string(),

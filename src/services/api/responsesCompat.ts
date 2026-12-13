@@ -1,3 +1,4 @@
+import { modelEffortError } from '../../utils/model/reasoningPolicy.js'
 import { APIConnectionError, APIError } from '@anthropic-ai/sdk'
 import { randomUUID } from 'node:crypto'
 import { joinBaseUrl } from './joinBaseUrl.js'
@@ -474,6 +475,10 @@ export async function createResponsesCompatStream(
     } catch {
       responseText = ''
     }
+    const rejection = modelEffortError(responseText, request.model)
+    if (rejection) {
+      throw new APIError(response.status, undefined, rejection.message, response.headers)
+    }
     // Detect context length overflow from Responses-format APIs
     const isContextOverflow =
       response.status === 400 ||
@@ -736,7 +741,7 @@ export async function* createAnthropicStreamFromResponses(input: {
         }
 
         const eventType = normalizeEventType(event, rawEvent.event)
-        if (eventType === 'error' || eventType === 'response.failed') throw streamAPIError(event)
+        if (eventType === 'error' || eventType === 'response.failed') throw streamAPIError(event, undefined, input.model)
         const usage = getUsage(event)
         if (!started) {
           started = true

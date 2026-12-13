@@ -9,11 +9,8 @@ import {
   EFFORT_LEVELS,
   getEffortCapability,
 } from './model/effortCapabilities.js'
-import { planEffortWire } from './model/effortGateway.js'
-import { getHostReasoningPolicy } from './model/reasoningPolicy.js'
 import { resolveAntModel } from './model/antModels.js'
 import { getModelEnvironment } from './model/runtimeModelContext.js'
-import { isEnvTruthy } from './envUtils.js'
 
 export type { EffortLevel }
 export { EFFORT_LEVELS }
@@ -50,27 +47,11 @@ export function parseEffortValue(value: unknown): EffortValue | undefined {
   return undefined
 }
 
-/**
- * Numeric values are model-default only and not persisted.
- * 'max' is session-scoped for external users (ants can persist it).
- * Write sites call this before saving to settings so the Zod schema
- * (which only accepts string levels) never rejects a write.
- */
-export function toPersistableEffort(
-  value: EffortValue | undefined,
-): EffortLevel | undefined {
-  if (value === 'low' || value === 'medium' || value === 'high') {
-    return value
-  }
-  if (value === 'max' && process.env.USER_TYPE === 'ant') {
-    return value
-  }
-  return undefined
+export function toPersistableEffort(value: EffortValue | undefined): EffortLevel | undefined {
+  return typeof value === 'string' && isEffortLevel(value) ? value : undefined
 }
 
 export function getInitialEffortSetting(): EffortLevel | undefined {
-  // toPersistableEffort filters 'max' for non-ants on read, so a manually
-  // edited settings.json doesn't leak session-scoped max into a fresh session.
   return toPersistableEffort(getInitialSettings().effortLevel)
 }
 
@@ -105,135 +86,25 @@ export function getEffortEnvOverride(): EffortValue | null | undefined {
     : parseEffortValue(envOverride)
 }
 
-/**
- * Capability + gateway mapping for one explicitly requested value.
- * Returns undefined when nothing can be sent (model or gateway unsupported).
- */
-function applyEffortForValue(
-  model: string,
-  value: EffortValue,
-  thinkingEnabled?: boolean,
-): { applied: EffortValue | undefined; reason?: string } {
-  const capability = getEffortCapability(model)
-  if (!capability.supportsEffort) {
-    return { applied: undefined, reason: '该模型不支持 effort' }
-  }
-  if (typeof value === 'number') {
-    return { applied: value }
-  }
-  const clamped =
-    capability.source !== 'catalog' && (value === 'max' || value === 'xhigh') && !capability.supportsMax
-      ? 'high'
-      : value
-  const plan = planEffortWire({ model, requested: clamped, thinkingEnabled })
-  if (plan.gateway === 'catalog') return { applied: plan.applied, reason: plan.detail }
-  if (!plan.wireEffort && !plan.extraBody) {
-    return { applied: undefined, reason: plan.detail ?? '该端点不支持 effort' }
-  }
-  return { applied: plan.applied ?? clamped, reason: plan.detail }
-}
-
-/**
- * Outcome of asking for one effort value on a model, without env overrides.
- * Used for user-facing warnings ("requested max → sent high") and tests.
- */
-export function describeEffortApplication(
-  model: string,
-  value: EffortValue | undefined,
-): {
-  supported: boolean
-  requested: EffortValue | undefined
-  applied: EffortValue | undefined
-  downgraded: boolean
-  reason?: string
-} {
-  const capability = getEffortCapability(model)
-  if (!capability.supportsEffort) {
-    return {
-      supported: false,
-      requested: value,
-      applied: undefined,
-      downgraded: false,
-      reason: '该模型不支持 effort',
-    }
-  }
-  if (value === undefined) {
-    return { supported: true, requested: undefined, applied: undefined, downgraded: false }
-  }
-  const outcome = applyEffortForValue(model, value)
-  return {
-    supported: outcome.applied !== undefined,
-    requested: value,
-    applied: outcome.applied,
-    downgraded: outcome.applied !== value,
-    reason: outcome.reason,
-  }
-}
-
-/** Resolve the effort value that will actually be sent to the API for a given
- * model, following the full precedence chain:
- *   env CLAUDE_CODE_EFFORT_LEVEL → appState.effortValue → model default
- *
- * Returns undefined when no effort parameter should be sent (env set to
- * 'unset', or no default exists for the model).
- */
+// An empty scoped choice or explicit auto must also mask any global preference.
 export function resolveAppliedEffort(
-  model: string,
+  _model: string,
   appStateEffortValue: EffortValue | undefined,
 ): EffortValue | undefined {
-  if (suppressEffort()) return undefined
   const scoped = getScopedEffort()
-  const envOverride = scoped ? undefined : getEffortEnvOverride()
-  if (envOverride === null) {
-    return undefined
-  }
-  const resolved =
-    (scoped ? scoped.value : envOverride ?? appStateEffortValue) ??
-    (getHostReasoningPolicy(model) ? undefined : getDefaultEffortForModel(model))
-  // max/xhigh are only valid for models whose capability matrix declares them;
-  // otherwise fall back to high (the API's usual default).
-  if (
-    (resolved === 'max' || resolved === 'xhigh') &&
-    !getHostReasoningPolicy(model) && !modelSupportsMaxEffort(model)
-  ) {
-    return 'high'
-  }
-  return resolved
-}
-
-/**
- * Full chain (env/appState/model default) + capability clamp + gateway mapping.
- * This is the value user-facing UI should report as "applied"; undefined means
- * no effort parameter will be sent.
- */
-export function getAppliedEffortValue(
-  model: string,
-  appStateEffort: EffortValue | undefined,
-  thinkingEnabled = !isEnvTruthy(getModelEnvironment().CLAUDE_CODE_DISABLE_THINKING),
-): EffortValue | undefined {
+  if (scoped) return scoped.value
   if (suppressEffort()) return undefined
-  const resolved = resolveAppliedEffort(model, appStateEffort)
-  if (resolved === undefined) {
-    if (getHostReasoningPolicy(model)) {
-      return planEffortWire({ model, requested: undefined, thinkingEnabled }).applied
-    }
-    return undefined
-  }
-  return applyEffortForValue(model, resolved, thinkingEnabled).applied
+  return getEffortEnvOverride() ?? appStateEffortValue
 }
 
-/**
- * Resolve the effort level to show the user. Wraps resolveAppliedEffort
- * with the 'high' fallback (what the API uses when no effort param is sent).
- * Single source of truth for the status bar and /effort output (CC-1088).
- */
+export const getAppliedEffortValue = resolveAppliedEffort
+
 export function getDisplayedEffortLevel(
   model: string,
   appStateEffort: EffortValue | undefined,
-): EffortLevel {
+): EffortLevel | undefined {
   const applied = getAppliedEffortValue(model, appStateEffort)
-  // No effort parameter sent: show the API's usual default.
-  return applied !== undefined ? convertEffortValueToLevel(applied) : 'high'
+  return applied === undefined ? undefined : convertEffortValueToLevel(applied)
 }
 
 /**

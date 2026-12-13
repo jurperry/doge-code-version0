@@ -1,4 +1,3 @@
-import { planReasoningRequest } from './reasoningRequest.js'
 import type { EffortLevel, EffortPolicy, ModelProtocol, ReasoningPolicy, ReasoningPresetId, ResponsePolicy, ThinkingPolicy } from './modelCatalog.js'
 
 const LEVELS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -20,20 +19,8 @@ export function effortLevels(): EffortLevel[] {
   return [...LEVELS]
 }
 
-function named(
-  field: string,
-  levels: EffortLevel[],
-  options?: {
-    defaultLevel?: EffortLevel
-    wireMap?: Partial<Record<EffortLevel, string>>
-    appliedMap?: Partial<Record<EffortLevel, EffortLevel>>
-  }
-): EffortPolicy {
-  return { mode: 'named', field, levels: [...levels], ...options }
-}
-
-function noEffort(): EffortPolicy {
-  return { mode: 'none' }
+function named(field: string): EffortPolicy {
+  return { mode: 'named', field, levels: [...LEVELS] }
 }
 
 function noThinking(): ThinkingPolicy {
@@ -56,12 +43,12 @@ function policy(
 }
 
 
-function effortField(protocol: ModelProtocol): string {
+export function effortField(protocol: ModelProtocol): string {
   return protocol === 'anthropic' ? 'output_config.effort' : protocol === 'responses' ? 'reasoning.effort' : 'reasoning_effort'
 }
 
 export function genericPolicy(protocol: ModelProtocol): ReasoningPolicy {
-  return policy('generic', noThinking(), noEffort(), protocol === 'responses'
+  return policy('generic', noThinking(), named(effortField(protocol)), protocol === 'responses'
     ? { openaiFields: ['reasoning_summary_text', 'reasoning_text'], display: 'summary' } : DEFAULT_RESPONSE)
 }
 
@@ -86,45 +73,28 @@ function supportsAutomaticResponsesSummary(baseURL?: string): boolean {
 export function inferReasoningPolicy(protocol: ModelProtocol, baseURL: string | undefined, model: string): ReasoningPolicy {
   const id = normalizeReasoningModelId(model).split('/').at(-1) ?? ''
   const field = effortField(protocol)
-  function namedPolicy(preset: ReasoningPresetId, map?: Partial<Record<EffortLevel, EffortLevel>>): ReasoningPolicy {
-    return policy(preset, { mode: 'always' }, named(field, LEVELS, map && { wireMap: map, appliedMap: map }))
+  function namedPolicy(preset: ReasoningPresetId): ReasoningPolicy {
+    return policy(preset, { mode: 'always' }, named(field))
   }
-  if (/^glm-5\.3(?:$|-)/.test(id)) return namedPolicy('glm', { medium: 'high', xhigh: 'max' })
-  if (/^kimi-k3\.1(?:$|-)/.test(id)) return namedPolicy('kimi', { xhigh: 'max' })
-  if (/^kimi-k3(?:$|-)/.test(id) || /^deepseek-(?:v4\.1|flash)(?:$|-)/.test(id)) {
-    return namedPolicy(id.startsWith('kimi') ? 'kimi' : 'deepseek', { medium: 'high', xhigh: 'high' })
-  }
-  if (/^grok-4\.[67](?:$|-)/.test(id)) return namedPolicy('xai', { max: 'xhigh' })
-  if (/^qwen4-max(?:$|-)/.test(id) && protocol !== 'anthropic') return namedPolicy('qwen', { medium: 'high', max: 'xhigh' })
+  if (/^glm-5\.3(?:$|-)/.test(id)) return namedPolicy('glm')
+  if (/^kimi-k3(?:[.-]|$)/.test(id)) return namedPolicy('kimi')
+  if (/^deepseek-(?:v4\.1|flash)(?:$|-)/.test(id)) return namedPolicy('deepseek')
+  if (/^grok-4\.[67](?:$|-)/.test(id)) return namedPolicy('xai')
+  if (/^qwen4-max(?:$|-)/.test(id) && protocol !== 'anthropic') return namedPolicy('qwen')
   if (/^qwen3[.-]8(?:$|-)/.test(id)) {
-    if (protocol === 'openai') return policy('qwen', { mode: 'toggle', field: 'enable_thinking', on: true, off: false }, {
-      mode: 'budget', field: 'thinking_budget', levels: [...LEVELS], budgets: { low: 1024, medium: 4096, high: 16384, xhigh: 24576, max: 32768 },
-      maxBudget: 32768, reserveOutputTokens: 1024
-    })
-    if (protocol === 'anthropic') return namedPolicy('qwen', { high: 'xhigh', max: 'xhigh' })
+    if (protocol === 'openai') return policy('qwen', { mode: 'toggle', field: 'enable_thinking', on: true, off: false }, named(field))
+    if (protocol === 'anthropic') return namedPolicy('qwen')
   }
   if (/^gpt-5\.[6-9](?:$|-)/.test(id) && protocol !== 'anthropic') {
     if (protocol === 'openai') return namedPolicy('openai')
     const thinking: ThinkingPolicy = supportsAutomaticResponsesSummary(baseURL)
       ? { mode: 'value', field: 'reasoning.summary', value: 'auto' }
       : noThinking()
-    return policy('openai', thinking, named(field, LEVELS), {
+    return policy('openai', thinking, named(field), {
       openaiFields: ['reasoning_summary_text', 'reasoning_text'],
       display: 'summary'
     })
   }
   if (/^claude-(?:opus|sonnet|fable|mythos)-5(?:$|-)/.test(id) && protocol === 'anthropic') return namedPolicy('anthropic')
   return genericPolicy(protocol)
-}
-
-export function builtinWireEffort(protocol: ModelProtocol, model: string, level: EffortLevel, outputLimit?: number, thinkingEnabled?: boolean) {
-  const policy = inferReasoningPolicy(protocol, undefined, model)
-  const effort = policy.effort
-  if (effort.mode === 'none' || thinkingEnabled === false) return undefined
-  if (effort.mode === 'named') {
-    const applied = effort.appliedMap?.[level] ?? level
-    return { applied, wireEffort: effort.wireMap?.[level] ?? level, downgraded: applied !== level }
-  }
-  const plan = planReasoningRequest({ policy, requested: level, outputLimit, thinkingEnabled })
-  return plan.applied === 'auto' ? undefined : { applied: plan.applied, extraBody: plan.request, downgraded: plan.downgraded }
 }

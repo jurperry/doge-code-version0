@@ -60,7 +60,7 @@ import { getTokenCountFromUsage } from '../../utils/tokens.js'
 import { EXIT_PLAN_MODE_V2_TOOL_NAME } from '../ExitPlanModeTool/constants.js'
 import { AGENT_TOOL_NAME, LEGACY_AGENT_TOOL_NAME } from './constants.js'
 import type { AgentDefinition } from './loadAgentsDir.js'
-import { agentRequestError, agentRequestErrorClass } from './agentCompletion.js'
+import { agentRequestError, canResumeAgentRequest } from './agentCompletion.js'
 export type ResolvedAgentTools = {
   hasWildcard: boolean
   validTools: string[]
@@ -659,7 +659,7 @@ export async function runAsyncAgentLifecycle({
       // 整个预算重付一遍（停滞流场景 3 批 ≈ 10 分钟才失败）；API 类
       //（429/5xx 等）才有「单次失败不整损小时级步骤」的续跑价值。
       // 抛出走失败收尾——break 会被 finalize 记成 completed。
-      if (agentRequestErrorClass(agentMessages) === 'network') throw apiError
+      if (!canResumeAgentRequest(agentMessages, apiError)) throw apiError
       // 首请求即败：agentMessages 只有错误 assistant，剥完为空——传空数组
       // 令提供方回退原始 prompt 重启（首败无进度损失，重启即续跑）
       const stripped = stripTrailingApiErrorMessages(agentMessages)

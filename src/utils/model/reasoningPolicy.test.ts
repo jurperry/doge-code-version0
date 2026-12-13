@@ -1,3 +1,5 @@
+import { isEffortError } from './effortError.js'
+import { streamAPIError } from '../../services/api/streamErrors.js'
 import { test, expect, beforeEach, afterEach } from 'bun:test'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -9,9 +11,7 @@ import { sshReasoningEnvironment } from './sshReasoningPolicy.js'
 import { captureModelEnvironment, runWithModelEnvironment } from './runtimeModelContext.js'
 import {
   getHostReasoningPolicy,
-  clearHostReasoningDisables,
-  disableHostReasoningPolicy,
-  getCatalogReasoningPolicy,
+  modelEffortError,
   hostReasoningLevels,
   hostResponseFields,
   planHostReasoning,
@@ -151,14 +151,14 @@ test('deepseek named effort maps the selected level and keeps response alias', (
   expect(plan.wireEffort).toBeUndefined()
   expect(plan.extraBody).toEqual({ reasoning_effort: 'high' })
   expect(plan.applied).toBe('high')
-  expect(plan.levels).toEqual(['low', 'high', 'max'])
+  expect(plan.levels).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
   expect(plan.supportsMax).toBe(true)
   expect(plan.responseFields).toEqual(['reasoning', 'reasoning_content'])
 })
 
-test('qwen budget turns on thinking and clamps the budget to output limit', () => {
-  const plan = planHostReasoning({ policy: qwen, requested: 'high', maxOutputTokens: 8192 })
-  expect(plan.extraBody).toEqual({ enable_thinking: true, thinking_budget: 7168 })
+test('legacy Qwen budget sends named effort without token conversion', () => {
+  const plan = planHostReasoning({ policy: qwen, protocol: 'openai', requested: 'high', maxOutputTokens: 8192 })
+  expect(plan.extraBody).toEqual({ enable_thinking: true, reasoning_effort: 'high' })
   expect(plan.applied).toBe('high')
   expect(hostResponseFields(qwen)).toEqual(['reasoning_content'])
 })
@@ -183,30 +183,23 @@ test('responses effort is nested under reasoning and summary stays', () => {
   expect(plan.responseFields).toEqual(['reasoning_summary_text'])
 })
 
-test('unsupported requested level downgrades to auto', () => {
+test('a narrow legacy level list cannot override explicit effort', () => {
   const plan = planHostReasoning({ policy: deepseek, requested: 'xhigh' })
-  expect(plan.extraBody).toBeUndefined()
-  expect(plan.applied).toBeUndefined()
-  expect(plan.downgraded).toBe(true)
-  expect(plan.warnings.length).toBe(1)
+  expect(plan.extraBody).toEqual({ reasoning_effort: 'xhigh' })
+  expect(plan.applied).toBe('xhigh')
 })
 
-test('auto uses the configured default level', () => {
+test('auto ignores the old local default', () => {
   const policy: HostReasoningPolicy = {
     ...deepseek,
     effort: { ...deepseek.effort, defaultLevel: 'high' }
   }
   const plan = planHostReasoning({ policy, requested: undefined })
-  expect(plan.extraBody).toEqual({ reasoning_effort: 'high' })
-  expect(plan.applied).toBe('high')
+  expect(plan.extraBody).toBeUndefined()
+  expect(plan.applied).toBeUndefined()
 })
 
-test('levels helper returns the declared ladder only', () => {
-  expect(hostReasoningLevels(deepseek)).toEqual(['low', 'high', 'max'])
-  expect(hostReasoningLevels({ ...deepseek, effort: { mode: 'none' } })).toEqual([])
-})
-
-test('explicit effort suppression keeps independent thinking and host Auto uses the catalog default', () => {
+test('explicit effort suppression keeps independent thinking and host auto omits the field', () => {
   const prev = process.env.CLAUDE_CODE_EFFORT_LEVEL
   const disabled = process.env.CLAUDE_CODE_DISABLE_EFFORT
   const host = process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST
@@ -227,8 +220,8 @@ test('explicit effort suppression keeps independent thinking and host Auto uses 
     process.env.DOGE_HOST_EFFORT_DEFAULT = '1'
     process.env.DOGE_ACTIVE_CONNECTION_ID = 'c1'
     process.env.CLAUDE_CODE_COMPATIBLE_API_PROVIDER = 'openai'
-    expect(planEffortWire({ model: 'catalog-model', requested: undefined }).wireEffort).toBe('high')
-    expect(getAppliedEffortValue('catalog-model', undefined)).toBe('high')
+    expect(planEffortWire({ model: 'catalog-model', requested: undefined }).wireEffort).toBeUndefined()
+    expect(getAppliedEffortValue('catalog-model', undefined)).toBeUndefined()
     process.env.CLAUDE_CODE_DISABLE_EFFORT = '1'
     expect(planEffortWire({ model: 'catalog-model', requested: undefined }).wireEffort).toBeUndefined()
     expect(getAppliedEffortValue('catalog-model', undefined)).toBeUndefined()
@@ -264,20 +257,20 @@ test('catalog limits and reasoning never fall through to an unrelated connection
   expect(catalogModelForRequest('same', { DOGE_ACTIVE_CONNECTION_ID: 'deleted' })).toBeUndefined()
 })
 
-test('catalog thinking defaults send an independent switch in auto and gate effort when off', () => {
+test('catalog thinking defaults send an independent switch in auto and keep effort when off', () => {
   if (qwen.thinking.mode !== 'toggle') throw new Error('Expected a toggle policy')
   const on = { ...qwen, thinking: { ...qwen.thinking, defaultEnabled: true } }
   const off = { ...qwen, thinking: { ...qwen.thinking, defaultEnabled: false } }
   expect(planHostReasoning({ policy: on, requested: undefined }).extraBody).toEqual({ enable_thinking: true })
-  expect(planHostReasoning({ policy: off, requested: 'xhigh' })).toMatchObject({
-    extraBody: { enable_thinking: false }, levels: [], supportsEffort: false,
+  expect(planHostReasoning({ policy: off, protocol: 'openai', requested: 'xhigh' })).toMatchObject({
+    extraBody: { enable_thinking: false, reasoning_effort: 'xhigh' }, supportsEffort: true,
   })
 })
 
 test('disabled thinking turns off a gateway toggle without sending a budget', () => {
-  const plan = planHostReasoning({ policy: qwen, requested: 'high', thinkingEnabled: false })
-  expect(plan.extraBody).toEqual({ enable_thinking: false })
-  expect(plan.applied).toBeUndefined()
+  const plan = planHostReasoning({ policy: qwen, protocol: 'openai', requested: 'high', thinkingEnabled: false })
+  expect(plan.extraBody).toEqual({ enable_thinking: false, reasoning_effort: 'high' })
+  expect(plan.applied).toBe('high')
 })
 
 test('suppressed effort preserves unrelated nested fields and the Anthropic budget floor', () => {
@@ -288,17 +281,14 @@ test('suppressed effort preserves unrelated nested fields and the Anthropic budg
   expect(planHostReasoning({ policy: budgetPolicy, requested: undefined, maxOutputTokens: 1025 }).extraBody).toEqual({ thinking: { type: 'enabled', budget_tokens: 1024 } })
 })
 
-test('wire rejection leaves response display rules available and applies only to the current route', () => {
-  const policy: HostReasoningPolicy = { ...responses, response: { openaiFields: [], display: 'none' } }
-  writeCatalog([{ model: 'same-model', policy }])
-  process.env.DOGE_ACTIVE_CONNECTION_ID = 'c1'
-  try {
-    disableHostReasoningPolicy('same-model')
-    expect(getHostReasoningPolicy('same-model')).toBeUndefined()
-    expect(getCatalogReasoningPolicy('same-model')?.response.display).toBe('none')
-    delete process.env.DOGE_ACTIVE_CONNECTION_ID
-    expect(getHostReasoningPolicy('same-model')?.response.display).toBe('none')
-  } finally {
-    clearHostReasoningDisables()
-  }
+test('custom field rejection stays terminal after SSE conversion or JSON error wrapping', () => {
+  const policy: HostReasoningPolicy = { ...deepseek, effort: { mode: 'named', field: 'generation.level', levels: ['high'] } }
+  writeCatalog([{ model: 'custom', policy }])
+  const problem = { error: { type: 'server_error', param: 'generation.level', message: 'invalid' } }
+  expect(isEffortError(streamAPIError(problem, undefined, 'custom'))).toBe(true)
+  expect(isEffortError(modelEffortError(JSON.stringify(problem), 'custom')?.message)).toBe(true)
+  const detail = { detail: [{ loc: ['body', 'generation', 'level'], msg: 'invalid' }] }
+  expect(isEffortError(modelEffortError(JSON.stringify(detail), 'custom')?.message)).toBe(true)
+  expect(modelEffortError(JSON.stringify({ error: 'busy', request: { reasoning_effort: 'high' } }), 'custom')).toBeUndefined()
+  expect(isEffortError('best effort connection failed')).toBe(false)
 })

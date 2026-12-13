@@ -830,7 +830,9 @@ async function* runAgentInContext({
     })
     // Nested agents in a workflow inherit isolation, but keep their own
     // explicit effort rather than the enclosing step agent's effort.
-    const scopedQuery = getScopedEffort() ? withScopedEffort(queryStream, agentDefinition.effort) : queryStream
+    const scopedQuery = getScopedEffort() || agentDefinition.effort !== undefined
+      ? withScopedEffort(queryStream, agentDefinition.effort)
+      : queryStream
     for await (const message of scopedQuery) {
       if (message.type === 'assistant') failedOrLimited = !!message.isApiErrorMessage
       if (message.type === 'stream_event') onStreamEvent?.(message)

@@ -245,3 +245,13 @@ test('a malformed environment update aborts the session before any message reach
   expect(await exitCode).toBe(1)
   expect(received(out).some(message => message.type === 'user')).toBe(false)
 })
+
+test('desktop relay opts in at handshake and forwards subsequent suggestion settings', async () => {
+  process.env.DOGE_SSH_PROMPT_SUGGESTIONS = '1'
+  const { host, out } = launch()
+  initialize(host)
+  send(host, { type: 'update_environment_variables', variables: { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: '0' } })
+  await until(() => received(out).some(message => message.variables?.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION === '0'), 'disabled')
+  expect(received(out)[0]?.request.promptSuggestions).toBe(true)
+  expect(received(out).at(-1)?.variables.DOGE_SSH_PROMPT_SUGGESTIONS).toBeUndefined()
+})

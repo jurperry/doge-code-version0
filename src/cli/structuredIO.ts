@@ -157,6 +157,7 @@ export class StructuredIO {
   // error from the API.
   private readonly resolvedToolUseIds = new Set<string>()
   private prependedLines: string[] = []
+  onEnvironmentChange?: (keys: readonly string[]) => void
   private onControlRequestSent?: (request: SDKControlRequest) => void
   private onControlRequestResolved?: (requestId: string) => void
 
@@ -373,6 +374,7 @@ export class StructuredIO {
             process.env[key] = value
           }
         }
+        this.onEnvironmentChange?.(keys)
         logForDebugging(
           `[structuredIO] applied update_environment_variables: ${keys.join(', ')}`,
         )

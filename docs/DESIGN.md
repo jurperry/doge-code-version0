@@ -14,6 +14,8 @@ Doge Code（`@doge-code/cli`，命令 `doge`）是 Claude Code 的第三方 Fork
 
 ## 2. 运行时与入口
 
+**SDK 提示词预测**（2.1.367）由 `initialize.promptSuggestions` 订阅。每次成功的用户回合可在缓存及权限检查后触发一次预测，SDK 限时 15 秒。`prompt_suggestion.result_uuid` 对应原始 `result.uuid`。`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=0` 可动态关闭，SSH 中继启动时以 `DOGE_SSH_PROMPT_SUGGESTIONS=1` 订阅，后续经白名单同步开关。
+
 - 无打包构建：`bun run dev` = `bun run ./src/bootstrap-entry.ts`；`bin` 的 `doge` 同指向该文件。启动链 `bootstrap-entry.ts`（注入 `MACRO`）→ `src/entrypoints/cli.tsx`（快速路径：`--version`、`--computer-use-mcp`、`remote-control`、`daemon`、`ps/logs/attach/kill`、`--worktree --tmux` 等）→ `main.tsx`（Commander + 初始化 + 分发）。
 - 最小可安装源码分发：`doge-code-install/`（`src/` 不含测试、`packages/@ant` 的两个本地包、`shims/`、`vendor/` 的两个源码目录与锁文件）由 `tools/sync-install-source.ts` 从已提交的源码逐字节生成，可整体拷到别的电脑 `bun install --frozen-lockfile && bun link` 使用；分支结束必同步（AGENTS 第一节第 8 条）。
 - `initializeEntrypoint()` 设 `CLAUDE_CODE_ENTRYPOINT`（`cli`/`sdk-cli`/`mcp` 等）；非交互判定 `hasPrintFlag || hasInitOnlyFlag || hasSdkUrl || !stdout.isTTY`（main.tsx:813）。`src/entrypoints/init.ts` 是 memoized 启动初始化（settings/env/hooks/LSP/遥测/cleanup 注册）。
@@ -41,7 +43,7 @@ Doge Code（`@doge-code/cli`，命令 `doge`）是 Claude Code 的第三方 Fork
 
 **双密钥互斥**：`DOGE_API_KEY` → SDK `apiKey` → `x-api-key`；`ANTHROPIC_AUTH_TOKEN` → `Authorization: Bearer`。并存时 `src/utils/apiKeyExclusivity.ts` `enforceApiKeyExclusivity()` 在 settings env 落地后按激活 profile 的 `authTokenType` 裁决：删除落败一方并告警，不拒绝启动（ssh auth-proxy/CCD 场景跳过）。其余认证：`ANTHROPIC_CUSTOM_HEADERS`（每行 `Name: Value`）、`CLAUDE_CODE_OAUTH_TOKEN(_FILE_DESCRIPTOR)`、`DOGE_ACTIVE_MODEL_PROFILE`/`DOGE_ACTIVE_CONNECTION_ID`。
 
-**Reasoning / effort 网关**：内部单一五档 `low|medium|high|xhigh|max`；能力与 wire 表达由 catalog 的 `ReasoningPolicy` 声明（`thinking`/`effort`/`response`）。`src/utils/model/reasoningPolicy.ts` 读策略并按「连接+provider+baseURL+模型」路由键禁用，`reasoningRequest.ts` 算可用档/预算/思考参数，`effortGateway.ts` 做网关映射（anthropic/openai/deepseek/glm/kimi/qwen/openrouter/xai/gemini/catalog/generic），`effortCapabilities.ts` + `effortMatrix.json` 管内建模型能力。环境门禁：`CLAUDE_CODE_EFFORT_LEVEL`（默认档）、`CLAUDE_CODE_ALWAYS_ENABLE_EFFORT`、`CLAUDE_CODE_DISABLE_EFFORT`。**诚实汇报**：`applied/downgraded/reason` 区分用户所选与真正发到 API 的档，网关不支持时可能不发字段；400 后该路由的 policy 进程内禁用，重试不再发同一参数；响应展示（`response.display` = full/summary/none、`openaiFields`）在 wire 失败后仍生效。GPT Responses 自动预设按模型声明强度，摘要字段仅在 HTTPS 的 api.openai.com 自动发送。网关可以用显式策略添加摘要字段。
+**Reasoning / effort 网关**：`CLAUDE_CODE_EFFORT_LEVEL` 或用户设置选择 `low/medium/high/xhigh/max`，显式自动档不发送强度。`reasoningRequest.ts` 处理思考开关、独立预算和请求字段，`effortGateway.ts` 对接协议，支持目录指定的字段路径。旧模型能力表、映射和上限不再限制用户选择。`effortError.ts` 识别协议字段、服务端参数错误及嵌套错误。强度拒绝直接向上报告，跳过重连、非流式回退和代理自动续跑。摘要和思考内容显示独立配置。
 
 ## 4. 模型目录与路由
 

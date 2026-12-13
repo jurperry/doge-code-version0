@@ -226,3 +226,19 @@ test('CLAUDE_CODE_MAX_RETRIES caps both classes for test harnesses', () => {
   expect(budget.maxRetries).toBe(2)
   expect(budget.otherMaxRetries).toBe(2)
 })
+
+test('effort rejections bypass server and model fallback budgets', async () => {
+  for (const status of [400, 408, 429, 503, 529]) {
+    let requests = 0
+    let caught: unknown
+    try {
+      for await (const _ of withRetry(async () => ({} as any), async () => {
+        requests++
+        throw new APIError(status, { param: 'reasoning.effort' }, 'invalid value',
+          new Headers({ 'x-should-retry': 'true', 'retry-after': '0' }))
+      }, { model: 'test', fallbackModel: 'fallback', thinkingConfig: { type: 'disabled' } })) {}
+    } catch (error) { caught = error }
+    expect(caught).toBeInstanceOf(CannotRetryError)
+    expect(requests).toBe(1)
+  }
+})
